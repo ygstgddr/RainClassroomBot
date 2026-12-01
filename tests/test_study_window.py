@@ -28,9 +28,10 @@ def test_time_bounds_and_legacy_storage(tmp_path):
     store.merge_course('a', '10', [sample()])
     with store.db() as db:
         db.execute('ALTER TABLE tasks DROP COLUMN available_from')
+        db.execute('ALTER TABLE tasks DROP COLUMN completion_known')
     reopened = Store(tmp_path)
     row, = reopened.rows('a')
-    assert row['available_from'] is None and not window_reason(None, row)
+    assert row['available_from'] is None and row['completion_known'] is None and not window_reason(None, row)
     assert Store(tmp_path).rows('a') == [row]
 
 

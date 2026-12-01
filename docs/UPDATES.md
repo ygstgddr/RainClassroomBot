@@ -12,6 +12,8 @@
 
 下载与检查可以在学习过程中运行；安装要求学习和打字均停止。桥接先锁住新操作并保存 `desired=paused`，复用退出流程等待所属 watchdog/worker 停止后启动安装程序。采用 Inno Setup 交互向导，传入当前安装目录、禁止自动重启和强制关闭程序；保留用户取消安装的机会。启动失败恢复窗口可操作状态，不继续学习。安装后用户从安装向导或快捷方式重新打开程序。
 
-安装器应始终保留稳定 `AppId` 与当前数据保护规则：已有配置 `onlyifdoesntexist`，不对账号、登录目录、任务数据库执行清空。发布前应补做安装版到下一版的真实升级验证。本轮不构建、不上传新包，验证使用本地虚构下载流与启动桩，不能当作已完成新安装版升级的证据。
+安装器使用稳定的 `AppId`。已有配置使用 `onlyifdoesntexist`，账号、登录目录和任务数据库随覆盖升级保留。验证覆盖升级时，请在独立测试目录安装前一版、添加测试配置、覆盖安装候选版本，再核对配置与任务记录。
+
+每次发版同步维护 [更新记录](../CHANGELOG.md)。在版本总览最前面添加一行，概括最重要的用户可见变化；在同版本的详情中列出新增功能、修复和必要的升级操作。Release 正文使用同一组已交付变化，附上安装包、源码包和 SHA-256 清单。仅本地构建的历史版本保留原标记。
 
 实现参考：[GitHub Releases REST API](https://docs.github.com/en/rest/releases/releases#get-the-latest-release)、[Inno Setup 命令行参数](https://jrsoftware.org/ishelp/topic_setupcmdline.htm)。

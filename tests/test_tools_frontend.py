@@ -5,6 +5,7 @@ the user's website or retaining the source text outside this test.
 """
 import asyncio
 from copy import deepcopy
+import time
 
 from playwright.async_api import async_playwright
 
@@ -78,17 +79,120 @@ def test_opening_year_filter_survives_window_resize_and_snapshot():
             browser = await engine.chromium.launch(channel="msedge", headless=True)
             try:
                 page = await open_page(browser, state, [])
-                state["courses"].append(dict(state["courses"][0], id="older", start_date="2024-09-01"))
+                original = state["courses"][0]
+                state["courses"].extend([
+                    dict(original, id="older", name="高等数学", start_date="2024-09-01", status="已结课", selected=False),
+                    dict(original, id="unknown", name="近代史", start_date=None, status="时间未知"),
+                ])
                 await page.evaluate("s=>window.RainUI.applySnapshot(s)", state)
-                await page.locator("#course-year").select_option("2024")
-                assert await page.locator('.course-card').count() == 1
-                assert await page.locator('.course-card').get_attribute('data-id') == 'older'
+                year = page.locator("#course-year")
+                menu = page.locator("#course-year-menu")
+                await year.press("Enter")
+                assert await menu.get_by_role("menuitemradio").all_text_contents() == ["全部年份", "2026", "2024", "日期未提供"]
+                await page.keyboard.press("End")
+                unknown = menu.get_by_role("menuitemradio", name="日期未提供")
+                await unknown.evaluate("el => window.keptYearOption = el")
+                state["courses"].reverse()
+                state["courses"].append(dict(original, id="newer", name="线性代数", selected=False))
+                await page.wait_for_function("window.RainUI.getState().snapshot.courses.length === 4")
+                assert await page.evaluate("document.activeElement === window.keptYearOption")
+                assert await year.get_attribute("aria-expanded") == "true"
+                await page.keyboard.press("ArrowUp")
+                await page.keyboard.press("Enter")
+                assert await menu.is_hidden()
+                assert await year.evaluate("el => document.activeElement === el")
+                courses = page.locator(".course-card")
+                assert await courses.count() == 1
+                assert await courses.first.get_attribute("data-id") == "older"
+                await page.get_by_role("button", name="进行中").click()
+                assert await courses.count() == 0
+                await page.get_by_role("button", name="全部课程").click()
+                await page.locator("#course-search").fill("线性代数")
+                assert await courses.count() == 0
+                await page.locator("#course-search").fill("高等数学")
+                assert await courses.count() == 1
                 await page.set_viewport_size({"width": 900, "height": 660})
-                assert await page.locator('#course-year').input_value() == "2024"
-                state["courses"].pop()
-                await page.evaluate("s=>window.RainUI.applySnapshot(s)", state)
-                assert await page.locator('#course-year').input_value() == ""
-                assert await page.locator('.course-card').get_attribute('aria-checked') == 'true'
+                assert await year.get_attribute("aria-label") == "开课年份：2024"
+                await year.press("ArrowDown")
+                assert await menu.get_by_role("menuitemradio", name="2024").get_attribute("aria-checked") == "true"
+                await page.keyboard.press("Escape")
+                assert await menu.is_hidden()
+                assert await year.evaluate("el => document.activeElement === el")
+                await year.click()
+                await page.locator("#course-search").click()
+                assert await menu.is_hidden()
+                await page.locator("#course-search").fill("")
+                await year.click()
+                state["courses"] = [original]
+                await page.wait_for_function("window.RainUI.getState().snapshot.courses.length === 1")
+                assert await year.get_attribute("aria-label") == "开课年份：全部年份"
+                assert await menu.get_by_role("menuitemradio", name="全部年份").evaluate("el => document.activeElement === el")
+                assert await courses.first.get_by_role("checkbox").get_attribute("aria-checked") == "true"
+            finally:
+                await browser.close()
+    asyncio.run(scenario())
+
+
+def test_catalog_popover_fits_above_toolbar_and_divider_tracks_sidebar():
+    async def scenario():
+        state = display_snapshot()
+        state["courses"][0]["id"] = "10"
+        async with async_playwright() as engine:
+            browser = await engine.chromium.launch(channel="msedge", headless=True)
+            try:
+                page = await open_page(browser, state, [])
+                await page.emulate_media(reduced_motion="reduce")
+                state["window"] = {"native_controls": True, "desktop_glass": True}
+                course = state["courses"][0]
+                state["courses"].extend(
+                    dict(course, id=str(year), start_date=f"{year}-09-01") for year in range(2012, 2026)
+                )
+                state["tasks"] = [
+                    dict(id=f"task-{index}", course_id="10", leaf_id=str(index), title=f"近期任务 {index}",
+                         type="homework", status="manual", deadline=time.time() + index * 3600)
+                    for index in range(1, 8)
+                ]
+                await page.evaluate("s => window.RainUI.applySnapshot(s)", state)
+                for width in (1540, 1264, 1000, 900):
+                    await page.set_viewport_size({"width": width, "height": 660})
+                    assert await page.locator(".sidebar").evaluate("""sidebar => {
+                      const rule = getComputedStyle(sidebar, '::after');
+                      const rail = sidebar.getBoundingClientRect();
+                      const main = document.querySelector('.main-content').getBoundingClientRect();
+                      const title = document.querySelector('.window-titlebar').getBoundingClientRect();
+                      const line = rail.left + sidebar.clientLeft + parseFloat(rule.left) + .5;
+                      return Math.abs(line - (main.left + rail.right) / 2) < 1 &&
+                        rail.top + parseFloat(rule.top) - title.bottom < 10 && rule.width === '1px';
+                    }""")
+                await page.get_by_role("button", name="展开其余 4 项").click()
+                trigger = page.locator("#course-year")
+                await trigger.evaluate("""el => {
+                  const viewport = document.querySelector('.main-content');
+                  viewport.scrollTop += el.getBoundingClientRect().bottom - viewport.getBoundingClientRect().bottom + 16;
+                }""")
+                await trigger.click()
+                menu = page.locator("#course-year-menu")
+                geometry = await menu.evaluate("""menu => {
+                  const rect = menu.getBoundingClientRect();
+                  const viewport = document.querySelector('.main-content').getBoundingClientRect();
+                  const trigger = document.querySelector('#course-year').getBoundingClientRect();
+                  const hit = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+                  return {above: menu.matches('[data-above]'), rect: rect.toJSON(), trigger: trigger.toJSON(),
+                    viewport: viewport.toJSON(), hit: menu.contains(hit), hitElement: hit?.className};
+                }""")
+                assert geometry["above"] and geometry["hit"], geometry
+                assert geometry["viewport"]["top"] <= geometry["rect"]["top"] < geometry["rect"]["bottom"] < geometry["trigger"]["top"], geometry
+                await page.keyboard.press("End")
+                assert await menu.get_by_role("menuitemradio", name="2012").evaluate("el => document.activeElement === el")
+                await page.keyboard.press("Enter")
+                assert await page.locator(".course-card").first.get_attribute("data-id") == "2012"
+                await trigger.click()
+                state["state"]["login_gate"] = True
+                await page.evaluate("s => window.RainUI.applySnapshot(s)", state)
+                assert await page.locator(".sidebar").is_hidden()
+                assert await menu.is_hidden()
+                await page.set_content(load_document(typing_window=True))
+                assert await page.locator(".sidebar").is_hidden()
             finally:
                 await browser.close()
     asyncio.run(scenario())

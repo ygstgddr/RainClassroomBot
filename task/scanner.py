@@ -97,9 +97,7 @@ async def scan(adapter, store, config, logger, catalog_only=False):
                         store.set('course_catalog:' + account['id'], list(catalog.values()))
                         record(store, logger, '课程时间读取失败', reason, {'course': course['name']})
                         return
-                    for task in store.rows(account['id']):
-                        if task['classroom_id'] == course['classroom_id'] and task['state'] != 'completed':
-                            store.update(task['key'], state='needs_adapter', note='该课程本次扫描失败')
+                    store.fail_course_scan(account['id'], course['classroom_id'])
                     record(store, logger, '扫描失败', reason, {'course': course['name']})
                 finally:
                     active.pop(course['classroom_id'], None)

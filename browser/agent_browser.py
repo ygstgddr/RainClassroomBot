@@ -5,6 +5,7 @@ All operations use the user's existing page and preserve the login profile.
 """
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass
 import re
 import time
 from urllib.parse import urlsplit
@@ -12,8 +13,18 @@ from uuid import uuid4
 
 from playwright.sync_api import sync_playwright, Error as BrowserError
 from browser.assessment_page import (adapt_groups, normalize_capture, question_script,
-    surface_script, fill_script, verify_fill_script, eligibility_script)
+    surface_script, fill_script, verify_fill_script, eligibility_script, question_states_script,
+    locate_question_script, save_feedback_script)
 from browser.assessment_route import assessment_origin
+
+
+@dataclass(frozen=True)
+class AssessmentTarget:
+    signature: tuple
+    registry: str
+    capture: tuple
+    expected: dict
+    proposals: list | None
 
 
 class AgentBrowser:
@@ -153,13 +164,16 @@ class AgentBrowser:
 
     def read_assessment_page(self, surface=None, groups=None):
         proposals = None
+        revision = self.navigation_revision
         if surface is not None:
             if surface != self.surface:
                 raise ValueError('页面观察已过期。')
             proposals = adapt_groups(surface, groups)
         result = self._eval(question_script(self._check(), self.registry, proposals))
         questions, warnings = normalize_capture(result)
-        capture = questions, warnings, self.navigation_revision
+        if self.navigation_revision != revision:
+            raise ValueError('读取期间题页已切换，请重新读取。')
+        capture = questions, warnings, revision
         self.capture = deepcopy(capture), result, proposals
         return capture
 
@@ -167,18 +181,84 @@ class AgentBrowser:
         if not self.capture or capture != self.capture[0] or capture[2] != self.navigation_revision:
             raise ValueError('题页已变化，请重新读取。')
         _, expected, proposals = self.capture
-        if self._eval(question_script(self._check(), self.registry, proposals)) != expected:
+        if (self._eval(question_script(self._check(), self.registry, proposals)) != expected
+                or capture[2] != self.navigation_revision):
             raise ValueError('题干或控件已变化，请重新读取。')
         return expected, proposals
 
-    def fill_assessment_answers(self, capture, answers, *, cancelled):
+    def remember_assessment_page(self, capture):
         expected, proposals = self.revalidate_assessment_page(capture)
-        if cancelled(): raise ValueError('操作已停止。')
+        return AssessmentTarget(self._signature, self.registry, deepcopy(self.capture[0]),
+                                deepcopy(expected), deepcopy(proposals))
+
+    def restore_assessment_page(self, target):
+        revision = self.navigation_revision
+        if self._signature != target.signature:
+            raise ValueError('回执对应的原题页已切换，请重新读取当前题页。')
+        self.registry = target.registry
+        questions, warnings, _ = deepcopy(target.capture)
+        capture = questions, warnings, revision
+        self.capture = deepcopy(capture), target.expected, target.proposals
+        self.revalidate_assessment_page(capture)
+        return capture
+
+    def assessment_question_states(self, capture):
+        expected, proposals = self.revalidate_assessment_page(capture)
+        return self._eval(question_states_script(self._check(), self.registry, proposals, expected))['items']
+
+    def locate_assessment_question(self, capture, question_id):
+        expected, proposals = self.revalidate_assessment_page(capture)
+        result = self._eval(locate_question_script(self._check(), self.registry, proposals, expected, question_id))
+        if self.navigation_revision != capture[2] or result.get('located') != question_id:
+            raise ValueError('定位期间题页已改变，请重新读取。')
+
+    def verify_assessment_answers(self, capture, answers):
+        expected, proposals = self.revalidate_assessment_page(capture)
+        result = self._eval(verify_fill_script(self._check(), self.registry, proposals, expected, answers))
+        return set(result['filled'])
+
+    def fill_assessment_answers(self, capture, answers, *, cancelled, only_empty=False):
+        expected, proposals = self.revalidate_assessment_page(capture)
+        if cancelled():
+            raise ValueError('操作已停止。')
+        probe = self.registry + '_save_' + uuid4().hex
+        controls = [control for question, identity in zip(capture[0], expected['identities'], strict=True)
+                    if question['id'] in answers for control in identity[2]]
+        try:
+            observing = self._eval(save_feedback_script(self.registry, probe, controls))['ready']
+        except ValueError:
+            observing = False
+        feedback = ''
+        try:
+            result = self._write_assessment_answers(capture, expected, proposals, answers, cancelled, only_empty)
+            if observing and set(result['filled']) - set(result.get('preserved', [])) and not cancelled():
+                try:
+                    self.page.wait_for_function('key => Boolean(window[key]?.check())', arg=probe, timeout=1100)
+                except BrowserError:
+                    pass
+        finally:
+            if observing:
+                try:
+                    # Clean up even when cancellation prevents further browser writes.
+                    if not self.page.is_closed():
+                        observed = self.page.evaluate(save_feedback_script(self.registry, probe))['message']
+                        if self.navigation_revision == capture[2]:
+                            feedback = observed
+                except BrowserError:
+                    pass
+        if feedback and not cancelled() and set(result['filled']) - set(result.get('preserved', [])):
+            result['page_save'] = {'state': 'confirmed', 'message': feedback}
+        return result
+
+    def _write_assessment_answers(self, capture, expected, proposals, answers, cancelled, only_empty):
         native, errors = [], {}
+        preserved = []
         remaining = dict(answers)
         for index, question in enumerate(capture[0]):
             qid = question['id']
-            if qid not in answers or question['kind'] != 'single' or question['issues']:
+            # Retrying needs a single synchronous DOM check-and-write so
+            # a manual answer entered while the model worked remains untouched.
+            if only_empty or qid not in answers or question['kind'] != 'single' or question['issues']:
                 continue
             option = next((i for i, value in enumerate(question['options']) if value['id'] == answers[qid]), None)
             if option is None:
@@ -206,15 +286,20 @@ class AgentBrowser:
             try:
                 if status['current'] != status['desired']:
                     label.click(timeout=5000)
+                else:
+                    preserved.append(qid)
                 self.page.wait_for_function('el=>el.isConnected && el.__vue__.model===el.__vue__.label', arg=label, timeout=5000)
                 native.append(qid)
             except BrowserError as exc:
                 errors[qid] = ('选项被页面浮层遮挡。请观察并关闭展开的答题卡或遮罩，再重试此题。'
                     if 'intercepts pointer events' in str(exc) else '点击后网页未确认选中，请重新观察控件状态再重试。')
-        result = (self._eval(fill_script(self._check(), self.registry, proposals, expected, remaining))
+        result = (self._eval(fill_script(self._check(), self.registry, proposals, expected, remaining,
+                                       only_empty=only_empty, track_existing=True))
                   if remaining else {'filled': [], 'errors': {}})
         result['filled'].extend(native)
         result['errors'].update(errors)
+        if preserved:
+            result.setdefault('preserved', []).extend(qid for qid in preserved if qid in native)
         if pending := result.pop('pending', None):
             self.page.wait_for_timeout(150)
             confirmed = self._eval(verify_fill_script(self._check(), self.registry, proposals, expected, pending))

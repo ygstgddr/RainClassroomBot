@@ -15,6 +15,9 @@ def load_config(root=None):
     # 旧安装保留原配置文件时，也默认启用本次新增功能。
     config.setdefault('auto_max_video_speed', True)
     config.setdefault('slides_page_seconds', 5)
+    # 已有安装可能保留旧默认直达路径；让课程目录决定使用哪个图文播放器。
+    if config.get('article_path_template') == '/v2/web/lms/{classroom_id}/graph/{leaf_id}':
+        config['article_path_template'] = ''
     if (type(config['slides_page_seconds']) not in (int, float)
             or not 1 <= config['slides_page_seconds'] <= 120):
         raise ValueError('配置 slides_page_seconds 必须在 1 到 120 秒之间')

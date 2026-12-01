@@ -278,7 +278,7 @@ _DOM_SCRIPT = r"""
   };
   const snapshot = result => ({
     questions: result.rows.map(row => row.question), identities: result.rows.map(row => row.identity),
-    truncated: result.truncated, unreadableFrames,
+    truncated: result.truncated, unreadableFrames, documentStarted: performance.timeOrigin,
   });
 
   const fileRequirement = new RegExp(request.fileRequirement, 'i');
@@ -306,6 +306,30 @@ _DOM_SCRIPT = r"""
   if (JSON.stringify(canonical(actual)) !== JSON.stringify(canonical(request.expected))) {
     return {error: '题页内容或答题控件已变化，请重新读取。'};
   }
+  const occupied = row => row.controls.some(el => el.indeterminate) || (
+    row.examRadios ? row.examRadios.some(vm => vm.model != null && vm.model !== '') :
+    row.controls.some(el => ['radio', 'checkbox'].includes(kindOf(el)) ? el.checked :
+      ['text', 'textarea'].includes(kindOf(el)) &&
+        (Boolean(readValue(el)) || (el.isContentEditable && el.querySelector('img, video, table'))))
+  );
+  if (request.mode === 'question-states') {
+    return {items: Object.fromEntries(current.rows.map(row => [row.question.id, {
+      occupied: occupied(row),
+      can_write: !row.question.issues.length && row.controls.length > 0 && row.controls.every(available),
+    }]))};
+  }
+  if (request.mode === 'locate') {
+    const row = current.rows.find(item => item.question.id === request.questionId);
+    if (!row || !row.root.isConnected || !visible(row.root)) {
+      return {error: '没有找到可定位的原题，请重新读取。'};
+    }
+    const target = row.slot && shown(row.controls[0]) && visible(row.controls[0])
+      ? row.controls[0] : row.stemNode || row.root;
+    target.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+    target.animate?.([{outline: '3px solid #b08519', outlineOffset: '4px'},
+      {outline: '3px solid transparent', outlineOffset: '4px'}], {duration: 1400});
+    return {located: row.question.id};
+  }
   if (request.mode === 'verify') {
     if (request.complete) {
       const bound = new Set(current.rows.flatMap(row => row.controls));
@@ -331,6 +355,7 @@ _DOM_SCRIPT = r"""
 
   const errors = {};
   const filled = [];
+  const preserved = [];
   const pending = {};
   const plans = [];
   const valuesOf = (row, property) => property === 'exam-radio'
@@ -339,8 +364,8 @@ _DOM_SCRIPT = r"""
   const plan = (row, property, values) => {
     const id = row.question.id;
     const original = valuesOf(row, property);
-    if (row.controls.some(el => el.indeterminate) ||
-        (original.some(Boolean) && original.some((value, index) => value !== values[index]))) {
+    if (occupied(row) && (request.onlyEmpty || row.controls.some(el => el.indeterminate) ||
+        !original.some(Boolean) || original.some((value, index) => value !== values[index]))) {
       errors[id] = '已保留页面上的现有答案。';
     } else {
       plans.push({row, property, values, original, id});
@@ -392,8 +417,13 @@ _DOM_SCRIPT = r"""
       continue;
     }
     const currentValues = valuesOf(live, property);
+    if (request.onlyEmpty && occupied(live)) {
+      errors[id] = '已保留页面上的现有答案。';
+      continue;
+    }
     if (currentValues.every((value, index) => value === values[index])) {
       filled.push(id);
+      preserved.push(id);
       continue;
     }
     if (controls.some(el => el.indeterminate) || currentValues.some((value, index) => value !== original[index])) {
@@ -453,7 +483,10 @@ _DOM_SCRIPT = r"""
       errors[id] = '答题控件未确认写入，请人工核对。';
     }
   }
-  return Object.keys(pending).length ? {filled, errors, pending} : {filled, errors};
+  const result = {filled, errors};
+  if (Object.keys(pending).length) result.pending = pending;
+  if (request.trackExisting && preserved.length) result.preserved = preserved;
+  return result;
 })()
 """
 _UNREADABLE = re.compile(r'[\ue000-\uf8ff\ufffd\U000f0000-\U0010fffd]|(?:锟斤拷|烫烫烫)')
@@ -477,9 +510,69 @@ def eligibility_script(origin, registry):
     return _script(origin, registry, 'eligibility')
 
 
-def fill_script(origin, registry, proposals, expected, answers):
+def fill_script(origin, registry, proposals, expected, answers, *, only_empty=False, track_existing=False):
     deadline = int(time.time() * 1000) + 6500
-    return _script(origin, registry, 'fill', proposals=proposals, expected=expected, answers=answers, deadline=deadline)
+    return _script(origin, registry, 'fill', proposals=proposals, expected=expected, answers=answers,
+                   deadline=deadline, onlyEmpty=only_empty, trackExisting=track_existing)
+
+
+def question_states_script(origin, registry, proposals, expected):
+    return _script(origin, registry, 'question-states', proposals=proposals, expected=expected)
+
+
+def locate_question_script(origin, registry, proposals, expected, question_id):
+    return _script(origin, registry, 'locate', proposals=proposals, expected=expected, questionId=question_id)
+
+
+def save_feedback_script(registry, probe, control_ids=None):
+    if control_ids is None:
+        return f'window[{json.dumps(probe)}]?.close() || {{message: ""}}'
+    request = json.dumps({'registry': registry, 'probe': probe, 'controls': list(control_ids)})
+    return r"""(request => {
+      const nodeId = window[request.registry];
+      if (typeof nodeId !== 'function') return {ready: false};
+      const controls = new Set(request.controls);
+      const selector = '[role=status], [role=alert], [aria-live=polite], [aria-live=assertive], .el-message--success';
+      const question = '[data-question-id], fieldset, .subject-item, .question-item, .question, [contenteditable], [role=textbox]';
+      const values = () => [...document.querySelectorAll(selector)].flatMap(el => {
+        if (el.closest(question + ', [hidden], [aria-hidden=true]') ||
+            el.querySelector('input, textarea, select, [contenteditable]')) return [];
+        const text = el.textContent.replace(/\s+/gu, ' ').trim();
+        return /^(?:答案|答题记录|答题进度)(?:保存成功|已保存)[。！!]?$/u.test(text) ? [[el, text]] : [];
+      });
+      let baseline = null;
+      let message = '';
+      const check = () => {
+        if (!message && baseline) {
+          for (const [el, text] of values()) {
+            if (baseline.get(el) === text || !el.getClientRects().length ||
+                (el.checkVisibility ? !el.checkVisibility({visibilityProperty: true, opacityProperty: true}) :
+                  ['hidden', 'collapse'].includes(getComputedStyle(el).visibility))) continue;
+            message = text;
+            break;
+          }
+        }
+        return message;
+      };
+      // Arm on the first input event from a reviewed, bound answer control.
+      // Announcements already present at that point belong to an earlier action.
+      const arm = event => {
+        if (!baseline && controls.has('c' + nodeId(event.target))) baseline = new Map(values());
+      };
+      const observer = new MutationObserver(check);
+      observer.observe(document.body, {subtree: true, childList: true, characterData: true, attributes: true});
+      document.addEventListener('input', arm, true);
+      document.addEventListener('change', arm, true);
+      window[request.probe] = {check, close: () => {
+        check();
+        observer.disconnect();
+        document.removeEventListener('input', arm, true);
+        document.removeEventListener('change', arm, true);
+        delete window[request.probe];
+        return {message};
+      }};
+      return {ready: true};
+    })(""" + request + ')'
 
 
 def verify_fill_script(origin, registry, proposals, expected, answers, *, complete=False):

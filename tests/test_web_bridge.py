@@ -85,6 +85,86 @@ def test_snapshot_whitelists_fields_and_scope(tmp_path):
     assert state['tasks'][0]['progress'] == 0
 
 
+def test_course_cards_show_five_soonest_open_tasks_from_the_exact_course(tmp_path):
+    store = ready_store(tmp_path)
+    now = time.time()
+    catalog = store.catalog()
+    catalog.append({'classroom_id': '101', 'name': catalog[0]['name'], 'end': now + 2000})
+    store.set('course_catalog:a', catalog)
+    store.merge_course('a', '10', [sample(leaf='old')])
+    store.merge_course('a', '10', [
+        dict(sample(leaf=str(i)), title=f'任务 {i}', deadline=now + i * 100)
+        for i in (6, 4, 5, 1, 3, 2)
+    ] + [
+        dict(sample(leaf='expired'), title='过期', deadline=now - 1),
+        dict(sample(leaf='future'), title='未开始', available_from=now + 30, deadline=now + 60),
+        dict(sample(leaf='locked'), title='锁定', state='locked', deadline=now + 10),
+        dict(sample(leaf='done'), title='完成', state='completed', evidence='confirmed', deadline=now + 50),
+        dict(sample(leaf='undated'), title='无日期'),
+    ])
+    store.merge_course('a', '101', [dict(sample(), key='a:101:1', classroom_id='101', title='同名另一班')])
+    store.merge_course('b', '10', [dict(sample('b'), title='另一个账号', deadline=now + 5)])
+    snapshot = WebInterface(store).snapshot()
+    cards = {course['id']: course for course in snapshot['courses']}
+    assert cards['10']['recent_tasks_status'] == 'available'
+    assert cards['10']['recent_tasks'] == [{'title': f'任务 {i}', 'deadline': now + i * 100} for i in range(1, 6)]
+    assert not cards['101']['selected']
+    assert cards['101']['recent_tasks'] == [{'title': '同名另一班', 'deadline': None}]
+    assert all(task['course_id'] == '10' for task in snapshot['tasks'])
+
+
+def test_course_card_assessments_deduplicate_and_only_show_task_deadlines(tmp_path):
+    store = ready_store(tmp_path)
+    now = time.time()
+    store.set('course_catalog:a', [*store.catalog(), {'classroom_id': '101', 'name': '作业班', 'end': now + 900}])
+    store.merge_course('a', '10', [
+        dict(sample(), title='队列同一道作业', kind='homework'),
+        dict(sample(leaf='2'), title='队列已完成', state='completed', evidence='confirmed'),
+        dict(sample(leaf='3'), title='状态已更新', kind='homework'),
+    ])
+    report = {'account': 'a', 'phase': 'done', 'started': now + 1, 'tasks': [
+        dict(id='10:1', state='manual', kind='homework', title='重复作业', deadline=now + 50, task_deadline=now + 50),
+        dict(id='10:2', state='manual', kind='homework', title='过时的未完成', task_deadline=now + 30),
+        dict(id='10:3', state='completed', kind='homework', title='已完成'),
+        dict(id='101:1', state='manual', kind='homework', title='截止时间未提供', deadline=now + 900, task_deadline=None),
+        dict(id='101:2', state='manual', kind='homework', title='单独扫描的测验', deadline=now + 900, task_deadline=now + 1500),
+        dict(id='101:3', state='unknown', kind='homework', title='未证实有待办', task_deadline=now + 15),
+        dict(id='101:4', state='manual', kind='homework', title='尚未开启', available_from=now + 20, task_deadline=now + 100),
+        dict(id='101:5:6', state='manual', kind='homework', title='无效 ID', task_deadline=now + 1),
+    ]}
+    store.set('assessment_inventory', report)
+    ui = WebInterface(store)
+    cards = {course['id']: course for course in ui.snapshot()['courses']}
+    assert cards['10']['recent_tasks'] == [{'title': '重复作业', 'deadline': now + 50}]
+    assert cards['101']['recent_tasks'] == [{'title': '单独扫描的测验', 'deadline': now + 1500},
+                                            {'title': '截止时间未提供', 'deadline': None}]
+    store.set('assessment_inventory', {**report, 'account': 'b'})
+    assert next(course for course in ui.snapshot()['courses'] if course['id'] == '101')['recent_tasks'] == []
+
+
+def test_course_cards_distinguish_unscanned_empty_and_unconfirmed(tmp_path):
+    store = ready_store(tmp_path)
+    store.set('course_catalog:a', [{'classroom_id': cid, 'name': '同名课程'} for cid in ('10', '30', '31', '32', '33')])
+    store.merge_course('a', '30', [])
+    store.fail_course_scan('a', '31')
+    store.merge_course('a', '32', [dict(sample(), classroom_id='32', key='a:32:1', state='manual',
+                                       completion_known=False, progress=None)])
+    ui = WebInterface(Store(tmp_path))
+
+    def cards():
+        return {course['id']: course['recent_tasks_status'] for course in ui.snapshot()['courses']}
+
+    assert cards() == {'10': 'available', '30': 'empty', '31': 'unknown', '32': 'unknown', '33': 'unscanned'}
+    store.select_courses(['33'])
+    store.set('desired', 'scan')
+    store.set('scan_progress', {'status': 'running', 'mode': 'tasks', 'started': time.time() - 1})
+    assert cards()['33'] == 'scanning'
+    store.merge_course('a', '33', [])
+    assert cards()['33'] == 'empty'
+    store.set('desired', 'login')
+    assert set(cards().values()) == {'unscanned'}
+
+
 def test_start_scans_implicitly_pause_resume_and_filters(tmp_path):
     store = ready_store(tmp_path)
     ui = WebInterface(store)

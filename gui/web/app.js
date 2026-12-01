@@ -12,19 +12,36 @@
   const courseNodes = new Map();
   const taskNodes = new Map();
   const selectedTasks = new Set();
-  let taskGroup = 'automatic', taskAccountScope = '';
+  let taskGroup = 'automatic', taskAccountScope = '', taskFiltersDirty = false;
   const taskAutomatic = (t) => t.execution_group ? t.execution_group === 'automatic' : ['video', 'article', 'slides'].includes(t.type) && !['manual', 'needs_adapter'].includes(t.status);
   const taskSelectable = (t) => t.selectable ?? (taskAutomatic(t) && ['pending', 'failed'].includes(t.status));
   const taskHidden = (t) => t.hidden_until_open === true || (t.status === 'locked' && (t.type === 'homework' || /作业/.test(t.type_label || '')));
-  const fingerprints = { courses: '', tasks: '', activity: '', history: '', assessment: '', chat: '' };
+  const taskUnfinished = (t) => t.status !== 'completed';
+  const queueTasks = (s) => s.tasks.filter(t => !taskHidden(t));
+  const fingerprints = { courses: '', tasks: '', activity: '', history: '', assessment: '', chat: '', review: '' };
   let assessmentTab = 'chat', assessmentKeySettings = false;
   let assessmentFeedback = '';
+  let activeReviewId = '';
+  let collapsedReviewId = '', assessmentConsoleInitialized = false;
   let previousReply;
   const assessmentEfforts = ['none', 'low', 'high', 'max'];
   const assessmentEffortLabels = ['快速', '低', '高', '最大'];
+  const assessmentReviewStatus = new Map([
+    ['filled', '已填入'], ['saved', '已保存'], ['withheld', '复核未通过'],
+    ['failed', '填写失败'], ['missing', '未作答'], ['manual', '需手动处理'],
+  ]);
+  const assessmentSubmissionStatus = new Map([
+    ['awaiting_review', '等待你交卷'], ['submitted', '已确认交卷'], ['blocked', '待处理'],
+  ]);
+  const assessmentOperationStatus = new Map([
+    ['agent', '正在运行'], ['retry', '正在重试'], ['locate', '正在定位'],
+    ['summary', '正在汇总'], ['capture', '正在读取'], ['review', '正在复核'],
+  ]);
+  const assessmentNeedsReview = item => !['filled', 'saved'].includes(item.status);
   let pollTimer = null, pollRunning = false, snapshotPromise = null, pollGeneration = 0, toastTimer = null, errorsInRow = 0, filtersInitialized = false;
   let browserRect, browserLayoutFrame = 0, browserLayoutCall = Promise.resolve();
   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  let overviewProgress = 0, overviewTarget = 0, overviewFrame = 0;
   const asText = (value) => value === null || value === undefined ? '' : String(value);
   const number = (value, fallback = 0) => Number.isFinite(Number(value)) ? Number(value) : fallback;
   const clamp = (value, min = 0, max = 100) => Math.min(max, Math.max(min, number(value)));
@@ -80,10 +97,15 @@
     const login = Boolean(b.enabled && loginGate() && b.login_surface);
     const host = $('login-browser-host'), panel = $('browser-panel');
     const container = login ? host : $('page-browser');
-    if (panel.parentElement !== container) container.appendChild(panel);
+    if (panel.parentElement !== container) {
+      container.appendChild(panel);
+      requestBrowserLayout();
+    }
     host.hidden = !login;
     if (login) $('login-screen').hidden = true;
-    setText('browser-status', b.message || '点击登录后连接');
+    const browserStatus = b.message || '点击登录后连接';
+    setText('browser-status', browserStatus);
+    $('browser-status').title = browserStatus;
     const address = $('browser-address');
     if (document.activeElement !== address) address.value = b.url || s?.site.url || '';
     const canBrowse = !ui.pending && b.can_navigate && ['ready', 'loading', 'navigation_error'].includes(b.phase);
@@ -101,7 +123,8 @@
     const m = b.media || {};
     const time = seconds => Number.isFinite(seconds) ? `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}` : '—';
     setText('browser-media', m.state ? `${m.state} · ${time(m.time)} / ${time(m.duration)} · ${m.rate}×` : '未检测到视频');
-    requestBrowserLayout();
+    if (!b.enabled) browserRect = undefined;
+    else if (browserRect === undefined) requestBrowserLayout();
   }
 
   function renderAssessment() {
@@ -119,19 +142,32 @@
     const opening = ['queued', 'opening'].includes(a.entry?.phase);
     const busy = ui.pending || Boolean(a.operation);
     const browserBusy = busy || s.state.busy || !a.available;
-    const keyOpen = !a.has_key || assessmentKeySettings;
+    const inventoryOpen = assessmentTab === 'tasks' && Boolean(a.tasks?.length);
+    const keyOpen = assessmentKeySettings || (!a.has_key && !inventoryOpen);
+    const receipt = a.review_receipt;
+    const reviewId = Array.isArray(receipt?.items) ? asText(receipt.receipt_id) : '';
+    if (activeReviewId !== reviewId) {
+      if (reviewId && assessmentTab === 'chat' && !panel.hidden && !keyOpen &&
+          document.activeElement !== $('assessment-chat-input')) assessmentTab = 'review';
+      activeReviewId = reviewId;
+    }
+    if (!reviewId && assessmentTab === 'review') assessmentTab = 'chat';
+    renderAssessmentLaunch(button, panel.hidden, a, reviewId ? receipt : null, opening, scanning);
     const chatting = !keyOpen && assessmentTab === 'chat';
     const tasksOpen = !keyOpen && assessmentTab === 'tasks';
+    const reviewing = !keyOpen && assessmentTab === 'review';
     $('assessment-reconnect').hidden = Boolean(a.available);
     $('assessment-reconnect').querySelector('button').disabled = ui.pending;
     $('assessment-key-form').hidden = !keyOpen;
-    $('assessment-key-settings').disabled = busy || !a.has_key;
+    $('assessment-key-settings').disabled = busy || (!a.has_key && keyOpen);
     $('assessment-key-settings').setAttribute('aria-expanded', String(keyOpen));
     $('assessment-clear-key').hidden = !a.has_key;
     $('assessment-key').disabled = $('assessment-save-key').disabled = $('assessment-clear-key').disabled = busy;
     $('assessment-agent-controls').hidden = keyOpen;
     $('assessment-chat-view').hidden = !chatting;
     $('assessment-task-view').hidden = !tasksOpen;
+    $('assessment-review-tab').hidden = !reviewId;
+    $('assessment-review-view').hidden = !reviewing;
     $('assessment-dock').hidden = keyOpen;
     $('assessment-chat-form').hidden = $('assessment-read-toggle').hidden = $('assessment-send').hidden = !chatting;
     document.querySelectorAll('.assessment-nav button').forEach(item => {
@@ -172,6 +208,7 @@
     $('assessment-clear-chat').disabled = busy || keyOpen || !a.history?.length;
     if (panel.hidden) return;
 
+    renderAssessmentReview(reviewId ? receipt : null, browserBusy || s.browser.phase !== 'ready', a.operation);
     const stats = a.stats || {}, failed = a.failed || [];
     const tasks = (a.tasks || []).filter(task => task.state !== 'completed');
     const types = tasks.reduce((counts, task) => counts.set(task.kind, (counts.get(task.kind) || 0) + 1), new Map());
@@ -205,7 +242,7 @@
       $('assessment-empty-icon').setAttribute('href', '#i-' + empty[2]);
     }
 
-    const hash = fingerprint([tasks, failed, browserBusy]);
+    const hash = fingerprint([tasks, failed, browserBusy, a.has_key]);
     if (fingerprints.assessment !== hash) {
       fingerprints.assessment = hash;
       $('assessment-failed-courses').replaceChildren(...failed.map(name => make('li', '', name)));
@@ -230,6 +267,7 @@
         list.append(section);
         rows.forEach(t => {
           const item = make('li', 'assessment-task');
+          item.dataset.id = asText(t.id);
           const mark = make('span', 'assessment-mark');
           mark.append(icon(t.requires_file ? 'file' : t.kind === 'exam' ? 'book' : 'list'));
           const copy = make('div');
@@ -251,7 +289,7 @@
             const open = actionButton('交给 Agent', 'assessment_select_task');
             open.title = '自动进入此任务，可能立即开始计时';
             open.dataset.id = t.id;
-            open.disabled = browserBusy;
+            open.disabled = browserBusy || !a.has_key;
             item.append(open);
           }
           items.append(item);
@@ -260,6 +298,115 @@
       $('assessment-tasks').replaceChildren(list);
     }
     renderAssessmentChat(a.history || [], a.operation === 'agent' ? (a.steps || []).at(-1) || '正在请求模型' : '', a.fill_receipt);
+  }
+
+  function renderAssessmentLaunch(button, collapsed, assessment, receipt, opening, scanning) {
+    const status = $('assessment-launch-state');
+    const step = assessment.operation === 'agent' ? assessment.steps?.at(-1) : '';
+    const operation = step || assessmentOperationStatus.get(assessment.operation) || (opening ? '正在进入任务' : scanning ? '正在扫描' : '');
+    const pending = receipt?.items.filter(assessmentNeedsReview).length || 0;
+    const review = receipt?.stale ? '请重新读取' : pending ? `${pending} 题待处理` :
+      receipt?.submission?.state === 'awaiting_review' ? '待核对' : receipt?.submission?.state === 'blocked' ? '待处理' : '';
+    const label = collapsed ? [operation, review].filter(Boolean).join(' · ') : '';
+    status.hidden = !label;
+    status.classList.toggle('needs-review', Boolean(review) && !operation);
+    setText('assessment-launch-label', label ? '答题工作台' : '自动答题(实验性)');
+    setText(status.id, label);
+    button.title = label;
+  }
+
+  function renderAssessmentReview(receipt, disabled, operation) {
+    const list = $('assessment-review-list');
+    const feed = $('assessment-review-feed');
+    const receiptId = asText(receipt?.receipt_id);
+    const hash = fingerprint([receiptId, receipt?.items, receipt?.page_save, receipt?.submission, receipt?.warnings]);
+    if (fingerprints.review !== hash) {
+      fingerprints.review = hash;
+      const sameReceipt = receiptId === list.dataset.receiptId;
+      const focused = sameReceipt && list.contains(document.activeElement) ? document.activeElement : null;
+      const selectedDetails = sameReceipt ? list.querySelector('details[open]') : null;
+      const selected = selectedDetails?.dataset.questionId;
+      const scrollTop = sameReceipt ? feed.scrollTop : 0;
+      const feedBounds = feed.getBoundingClientRect();
+      const previousBounds = selectedDetails?.firstElementChild.getBoundingClientRect();
+      const selectedVisible = previousBounds && previousBounds.top < feedBounds.bottom && previousBounds.bottom > feedBounds.top;
+      list.dataset.receiptId = receiptId;
+
+      const items = receipt?.items || [];
+      const exceptions = items.filter(assessmentNeedsReview);
+      const completed = items.filter(item => !assessmentNeedsReview(item));
+      const count = $('assessment-review-count');
+      count.hidden = !exceptions.length;
+      setText(count.id, exceptions.length);
+      $('assessment-review-tab').setAttribute('aria-label', exceptions.length ? `逐题核对，${exceptions.length} 题待处理` : '逐题核对');
+      setText('assessment-review-summary', items.length ? `共 ${items.length} 题 · ${completed.length} 题已填 · ${exceptions.length} 题待处理` : '本次未读到可核对的题目');
+      const pageSave = $('assessment-review-save');
+      setText(pageSave.id, receipt?.page_save?.state === 'confirmed' ? '已确认保存' : '未确认保存');
+      pageSave.title = asText(receipt?.page_save?.message);
+
+      const submission = receipt?.submission;
+      setText('assessment-review-submission', assessmentSubmissionStatus.get(submission?.state) || '待确认');
+      const note = $('assessment-review-note');
+      const notes = [submission?.message, ...(receipt?.warnings || [])].filter(Boolean);
+      setText(note.id, notes.join('\n'));
+      note.hidden = !notes.length;
+
+      const rows = [...exceptions, ...completed].map(item => {
+        const id = asText(item.id);
+        const entry = make('li', 'assessment-review-item');
+        if (assessmentNeedsReview(item)) entry.classList.add('needs-review');
+        const details = make('details');
+        details.dataset.questionId = id;
+        details.name = 'assessment-review-questions';
+        details.open = selected === id;
+        const label = item.label || `第 ${id} 题`;
+        const status = assessmentReviewStatus.get(item.status) || '状态待确认';
+        const summary = make('summary');
+        summary.append(make('strong', '', label), make('span', 'assessment-review-status', status), icon('chevron'));
+        const body = make('div', 'assessment-review-detail');
+        if (item.stem) body.append(make('p', 'assessment-review-stem', item.stem));
+        if (item.answer_preview) {
+          const answer = make('p', 'assessment-review-answer');
+          answer.append(make('strong', '', '已填答案'), make('span', '', item.answer_preview));
+          body.append(answer);
+        }
+        if (item.message) body.append(make('p', '', item.message));
+        const controls = make('div', 'assessment-review-actions');
+        for (const [offered, action, buttonLabel, symbol] of [
+          [item.can_locate, 'assessment_locate_question', '定位题目', 'target'],
+          [item.can_retry, 'assessment_retry_question', '仅重试此题', 'refresh'],
+        ]) {
+          if (offered !== true) continue;
+          const button = actionButton(buttonLabel, action, symbol);
+          button.setAttribute('aria-label', `${buttonLabel} · ${label}`);
+          button.dataset.id = id;
+          button.dataset.receiptId = receiptId;
+          controls.append(button);
+        }
+        if (controls.childElementCount) body.append(controls);
+        if (!body.childElementCount) body.append(make('p', '', '暂无补充说明'));
+        const operationNote = make('p', 'assessment-review-operation');
+        operationNote.hidden = true;
+        operationNote.setAttribute('role', 'status');
+        body.append(operationNote);
+        details.append(summary, body);
+        entry.append(details);
+        return entry;
+      });
+      list.replaceChildren(...rows);
+      feed.scrollTop = scrollTop;
+      const summary = list.querySelector('details[open] > summary');
+      if (summary && selectedVisible) feed.scrollTop += summary.getBoundingClientRect().top - previousBounds.top;
+      if (summary && focused) summary.focus({preventScroll: true});
+    }
+    list.querySelectorAll('details').forEach(row => {
+      row.querySelectorAll('button').forEach(button => { button.disabled = disabled; });
+      const status = row.querySelector('.assessment-review-operation');
+      const active = row.dataset.questionId === asText(receipt?.active_question_id);
+      const message = active && operation === 'retry' ? '正在重试此题…' : active && operation === 'locate' ? '正在定位此题…' : '';
+      if (status.textContent !== message) status.textContent = message;
+      status.hidden = !message;
+    });
   }
 
   function assessmentReceipt(result) {
@@ -533,18 +680,16 @@
       return;
     }
     closeMenu();
+    closeCatalogMenu();
     if (!s) return;
     const status = s.state.login_status || 'idle';
-    const label = s.site.label || '雨课堂';
-    setText('login-site-label', label);
-    setText('login-destination-name', label);
+    setText('login-destination-name', s.site.label || '雨课堂');
     setText('login-destination-url', s.site.url || '请选择你学校使用的雨课堂站点');
-    setText('login-version', s.version ? '工作台 · v' + s.version.replace(/^v/, '') + (s.development ? ' · 开发版' : '') : '雨课堂学习工作台');
+    setText('login-version', s.version ? 'v' + s.version.replace(/^v/, '') + (s.development ? ' · 开发版' : '') : '');
     setText('login-panel-title', status === 'waiting' ? '在浏览器中完成登录' : status === 'error' ? '重新连接账号' : '账号登录');
-    const defaults = { idle: '点击后打开 Edge，确认登录后自动进入课程页。', connecting: '正在打开 Edge 并检查已有登录状态…', waiting: '请在 Edge 中完成登录，这里会自动同步。', error: '暂时未能连接，请重新登录或检查站点地址。' };
+    const defaults = { idle: '通过 Edge 登录，已有登录状态会自动复用。', connecting: '正在打开 Edge 并检查已有登录状态…', waiting: '请在 Edge 中完成登录，这里会自动同步。', error: '暂时未能连接，请重新登录或检查站点地址。' };
     const message = s.state.login_message || defaults[status] || defaults.idle;
-    setText('login-status', s.browser?.enabled ? message.replace(/Edge(?: 窗口)?/g, '内置浏览器') : message);
-    setText('login-browser-step', s.browser?.enabled ? '在内置浏览器中确认账号' : '在 Edge 中确认账号');
+    setText('login-status', s.browser?.enabled ? message.replace(/ ?Edge(?: 窗口)?/g, '内置浏览器') : message);
     $('login-status').classList.toggle('is-error', status === 'error');
     syncLoginControls();
   }
@@ -596,6 +741,93 @@
     } finally { ui.windowPending = false; renderWindowFrame(); }
   }
 
+  function taskOverviewSweepPath(percent) {
+    if (percent === 0) return '';
+    const radius = 42;
+    const halfWidth = Math.min(6.5, percent * 5);
+    const outer = radius + halfWidth;
+    const inner = radius - halfWidth;
+    if (percent === 100) {
+      return [outer, inner].map(r =>
+        `M50 ${50 - r} A${r} ${r} 0 0 1 50 ${50 + r} A${r} ${r} 0 0 1 50 ${50 - r} Z`
+      ).join(' ');
+    }
+    // Keep the caps apart near completion. The remaining gap shrinks to zero
+    // together with the rounded ends, then the 100% path joins into one ring.
+    const cap = halfWidth * Math.min(1, (100 - percent) / 5);
+    const capAngle = Math.atan(cap / Math.sqrt(outer * inner));
+    const compensation = clamp((percent - 82) / 12, 0, 1);
+    const easedCompensation = compensation * compensation * (3 - 2 * compensation);
+    const angle = percent * Math.PI / 50 - 2 * capAngle * easedCompensation;
+    const degrees = angle * 180 / Math.PI;
+    const large = angle > Math.PI ? 1 : 0;
+    const point = r => `${50 + r * Math.sin(angle)} ${50 - r * Math.cos(angle)}`;
+    return `M50 ${50 - outer} A${outer} ${outer} 0 ${large} 1 ${point(outer)}
+      A${cap} ${halfWidth} ${degrees} 0 1 ${point(inner)}
+      A${inner} ${inner} 0 ${large} 0 50 ${50 - inner}
+      A${cap} ${halfWidth} 0 0 1 50 ${50 - outer} Z`;
+  }
+
+  function paintTaskOverviewProgress(percent) {
+    overviewProgress = percent;
+    $('task-overview-sweep-path').setAttribute('d', taskOverviewSweepPath(percent));
+    const arc = $('task-overview-arc');
+    arc.style.setProperty('--overview-progress', percent + '%');
+    arc.classList.toggle('has-progress', percent > 0);
+  }
+
+  function animateTaskOverviewProgress(target) {
+    if (target === overviewTarget && (!reduceMotion.matches || !overviewFrame)) return;
+    cancelAnimationFrame(overviewFrame);
+    overviewTarget = target;
+    const from = overviewProgress;
+    if (reduceMotion.matches || target === from) {
+      overviewFrame = 0;
+      paintTaskOverviewProgress(target);
+      return;
+    }
+    const start = performance.now();
+    const duration = 260 + Math.abs(target - from) * 4.2;
+    function step(now) {
+      const time = Math.max(0, Math.min(1, (now - start) / duration));
+      const eased = time * time * (3 - 2 * time);
+      paintTaskOverviewProgress(time === 1 ? target : from + (target - from) * eased);
+      overviewFrame = time < 1 ? requestAnimationFrame(step) : 0;
+    }
+    overviewFrame = requestAnimationFrame(step);
+  }
+
+  reduceMotion.addEventListener('change', () => animateTaskOverviewProgress(overviewTarget));
+
+  function renderTaskOverview(s) {
+    const tasks = queueTasks(s);
+    const unfinished = tasks.filter(taskUnfinished);
+    const automatic = unfinished.filter(taskAutomatic).length;
+    const percent = tasks.length ? (tasks.length - unfinished.length) * 100 / tasks.length : 0;
+    const percentValue = tasks.length ? String(Math.floor(percent)) : '—';
+    const percentUnit = tasks.length ? '%' : '';
+    animateTaskOverviewProgress(percent);
+    setText('task-overview-percent-value', percentValue);
+    setText('task-overview-percent-unit', percentUnit);
+    setText('task-overview-remaining', unfinished.length);
+    setText('task-overview-automatic-count', automatic);
+    setText('task-overview-manual-count', unfinished.length - automatic);
+    setText('nav-task-count', tasks.length);
+    setText('metric-selected', s.counts.selected);
+    setText('metric-courses', ' / ' + s.counts.courses);
+    setText('metric-tasks', tasks.length);
+    for (const [group, count, description] of [
+      ['all', unfinished.length, '全部未完成任务'],
+      ['automatic', automatic, '可自动完成的未完成任务'],
+      ['manual', unfinished.length - automatic, '需手动完成的未完成任务']
+    ]) {
+      const button = $('task-overview-' + group);
+      button.disabled = !count;
+      button.setAttribute('aria-label', (count ? '查看' : '') + description + '，' + count + ' 项' +
+        (group === 'all' && tasks.length ? '，完成率 ' + percentValue + percentUnit : ''));
+    }
+  }
+
   function renderHeader() {
     const s = ui.snapshot, phase = s.state.phase, primary = s.state.primary || {}, counts = s.counts;
     document.querySelector('.hero').dataset.phase = phase;
@@ -615,12 +847,8 @@
     if (avatar.dataset.initial !== initial) { avatar.replaceChildren(initial ? document.createTextNode(initial) : icon('user')); avatar.dataset.initial = initial; }
     setText('version-label', s.version ? 'v' + s.version.replace(/^v/, '') + (s.development ? ' · 开发版' : '') : '');
     setText('nav-course-count', counts.courses);
-    setText('nav-task-count', counts.tasks);
-    setText('metric-selected', counts.selected);
-    setText('metric-courses', ' / ' + counts.courses);
-    setText('metric-tasks', counts.tasks);
-    setText('metric-completed', counts.completed);
-    setText('metric-pending', counts.pending);
+    renderTaskOverview(s);
+    renderCourseReminders();
     $('nav-error-dot').hidden = !counts.errors;
     setText('error-count', counts.errors);
     setText('primary-label', primary.label || '开始学习');
@@ -655,48 +883,250 @@
   }
 
   function createCourseNode(course) {
-    const node = make('button', 'course-card glass');
-    node.type = 'button'; node.dataset.id = asText(course.id); node.dataset.testid = 'course-card'; node.setAttribute('role', 'checkbox');
-    const check = make('span', 'course-check'); check.appendChild(icon('check'));
-    const title = make('h3');
-    const name = make('div', 'course-name');
-    const group = make('small', 'course-class');
-    name.append(title, group);
-    const start = make('time', 'course-date'), end = make('time', 'course-date course-end');
+    const node = make('article', 'course-card glass');
+    node.dataset.id = asText(course.id); node.dataset.testid = 'course-card';
+    const check = make('button', 'course-check');
+    check.type = 'button';
+    check.setAttribute('role', 'checkbox');
+    check.appendChild(icon('check'));
+    const header = make('div', 'course-card-heading');
+    const title = make('h3', 'course-name');
     const status = make('span', 'pill');
-    const dates = make('div', 'course-dates');
+    header.append(title, status);
+    const meta = make('div', 'course-card-meta');
+    const group = make('small', 'course-class');
+    const start = make('time', 'course-date'), end = make('time', 'course-date course-end');
+    const dates = make('span', 'course-dates');
     const separator = document.createTextNode(' – ');
     dates.append(icon('clock'), start, separator, end);
-    node.append(name, check, status, dates);
-    node._parts = { title, group, start, end, separator, status };
+    meta.append(dates, group);
+    const preview = make('div', 'course-task-preview');
+    const caption = make('div', 'course-task-caption');
+    const dueLabel = make('span', 'course-task-date', '截止日');
+    caption.append(make('h4', 'course-task-heading', '最近的任务'), dueLabel);
+    const tasks = make('ul', 'course-recent-tasks');
+    const empty = make('p', 'course-task-empty');
+    preview.append(caption, tasks, empty);
+    title.id = `course-name-${course.id}`;
+    status.id = `course-status-${course.id}`;
+    meta.id = `course-meta-${course.id}`;
+    preview.id = `course-preview-${course.id}`;
+    check.setAttribute('aria-labelledby', title.id);
+    check.setAttribute('aria-describedby', `${status.id} ${meta.id} ${preview.id}`);
+    node.append(header, meta, preview, check);
+    node._parts = { title, group, start, end, separator, status, tasks, empty, dueLabel, check };
     return node;
   }
 
+  const courseTaskDate = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit'});
+  const courseTaskDateTime = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', year: 'numeric',
+    month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+  const courseTaskMessages = {
+    scanning: '正在扫描任务…',
+    empty: '暂无未完成任务',
+    unknown: '任务暂未同步',
+  };
+
+  function renderCourseTasks({tasks: list, empty, dueLabel}, course) {
+    const tasks = Array.isArray(course.recent_tasks) ? course.recent_tasks.slice(0, 5) : [];
+    const key = fingerprint([tasks, course.recent_tasks_status]);
+    if (list._tasksKey === key) return;
+    list._tasksKey = key;
+    list.replaceChildren(...tasks.map(task => {
+      const row = make('li', 'course-recent-task');
+      const title = asText(task.title);
+      const deadline = new Date(number(task.deadline) * 1000);
+      const hasDeadline = Number.isFinite(deadline.getTime()) && deadline.getTime() > 0;
+      const due = hasDeadline ? '截止 ' + courseTaskDateTime.format(deadline) : '未提供截止日期';
+      const date = make(hasDeadline ? 'time' : 'span', 'course-task-date', hasDeadline ? courseTaskDate.format(deadline) : '未公布');
+      if (hasDeadline) date.dateTime = deadline.toISOString();
+      date.setAttribute('aria-label', due);
+      row.title = `${title} · ${due}`;
+      row.append(make('span', 'course-task-title', title), date);
+      return row;
+    }));
+    list.hidden = !tasks.length;
+    dueLabel.hidden = !tasks.length;
+    empty.hidden = Boolean(tasks.length);
+    if (!tasks.length) empty.textContent = courseTaskMessages[course.recent_tasks_status] || '任务尚未扫描';
+  }
+
   const dateShort = (text) => { const value = asText(text); return !value || /未提供|未知/.test(value) ? '时间未提供' : value.slice(0, 10); };
-  const openingYear = course => asText(course.start_date).match(/^\d{4}/)?.[0] || '';
+  const openingYear = course => asText(course.start_date).match(/^\d{4}/)?.[0] || 'unknown';
+  const yearLabel = year => year === 'unknown' ? '日期未提供' : year || '全部年份';
   let selectedYear = '', yearOptionsKey;
-  function renderCourses(force = false) {
-    const s = ui.snapshot; if (!s || (ui.page !== 'courses' && !force)) return;
-    const yearCounts = new Map();
-    for (const course of s.courses) {
-      const year = openingYear(course) || 'unknown';
-      yearCounts.set(year, (yearCounts.get(year) || 0) + 1);
+  const reminderLimit = 3, reminderDays = 7 * 24 * 60 * 60;
+  const reminderTime = new Intl.DateTimeFormat('zh-CN', {timeZone: 'Asia/Shanghai', month: '2-digit',
+    day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
+  let reminderScope = '', reminderFingerprint = '', remindersExpanded = false;
+
+  function courseReminders(snapshot) {
+    if (!snapshot.account.logged_in || loginGate() || ['switching', 'closing'].includes(snapshot.state.phase)) return [];
+    const now = Date.now() / 1000, assessment = snapshot.assessment;
+    const inventory = snapshot.browser?.enabled && Array.isArray(assessment?.tasks) ? assessment.tasks : [];
+    const receipt = assessment?.review_receipt;
+    const reviewId = snapshot.browser?.enabled && assessment?.has_key && !receipt?.stale &&
+      receipt?.receipt_id && Array.isArray(receipt.items) && receipt.items.length &&
+      ['awaiting_review', 'blocked'].includes(receipt.submission?.state) ? asText(receipt.task_id) : '';
+    const byId = new Map();
+    for (const task of snapshot.tasks) {
+      const id = `${asText(task.course_id)}:${asText(task.leaf_id)}`;
+      if (/^\d+:\d+$/.test(id) && asText(task.id)) byId.set(id, {queue: task});
     }
-    const yearIds = [...yearCounts.keys()].filter(id => id !== 'unknown').sort().reverse();
-    if (yearCounts.has('unknown')) yearIds.push('unknown');
-    if (selectedYear && !yearCounts.has(selectedYear)) selectedYear = '';
-    const yearKey = JSON.stringify([...yearCounts]);
+    for (const task of inventory) {
+      const id = asText(task.id);
+      if (/^\d+:\d+$/.test(id)) byId.set(id, {...byId.get(id), inventory: task});
+    }
+    const classes = new Map(snapshot.courses.map(course => [asText(course.id), course]));
+    const terminal = ['completed', 'locked', 'expired', 'unopened'];
+    const rows = [];
+    for (const [id, {queue, inventory: task}] of byId) {
+      const course = classes.get(id.split(':')[0]);
+      if (['未开课', '已结束'].includes(course?.status) || (queue && taskHidden(queue))) continue;
+      const records = [queue, task].filter(Boolean);
+      if (records.some(record => terminal.includes(record.status || record.state) ||
+        (number(record.deadline) > 0 && number(record.deadline) <= now) || number(record.available_from) > now)) continue;
+      const due = [queue?.deadline, task?.task_deadline].map(value => number(value)).filter(value => value > 0);
+      const deadline = due.length ? Math.min(...due) : 0;
+      if (deadline && deadline <= now) continue;
+      const title = asText(queue?.title || task?.title);
+      if (!title) continue;
+      const nearing = deadline > 0 && deadline - now <= reminderDays;
+      const upload = task?.requires_file === true || queue?.requires_file === true;
+      const review = id === reviewId;
+      if (!(nearing || upload || review)) continue;
+      const courseName = asText(course?.name || queue?.course_name || task?.course);
+      const className = asText(course?.class_name || task?.class_name);
+      rows.push({id, title, detail: [...new Set([courseName, className].filter(Boolean))].join(' · '),
+        deadline: nearing ? deadline : 0, upload, review, queueId: asText(queue?.id), inInventory: Boolean(task)});
+    }
+    return rows.sort((a, b) => (a.deadline || Infinity) - (b.deadline || Infinity) ||
+      Number(b.review) - Number(a.review) || a.title.localeCompare(b.title, 'zh-CN') || a.id.localeCompare(b.id));
+  }
+
+  function renderCourseReminders() {
+    const s = ui.snapshot, section = $('course-reminders'), list = $('course-reminders-list');
+    if (ui.page !== 'courses') { section.hidden = true; return; }
+    const scope = fingerprint([s.site.url, s.account]);
+    if (scope !== reminderScope) { remindersExpanded = false; reminderScope = scope; }
+    const reminders = courseReminders(s);
+    section.hidden = !reminders.length;
+    if (!reminders.length) remindersExpanded = false;
+    const hash = fingerprint([reminders, remindersExpanded, scope]);
+    if (hash === reminderFingerprint) return;
+    reminderFingerprint = hash;
+    const toggle = $('course-reminders-toggle');
+    const additional = Math.max(0, reminders.length - reminderLimit);
+    toggle.hidden = !additional;
+    toggle.setAttribute('aria-expanded', String(remindersExpanded && Boolean(additional)));
+    toggle.textContent = remindersExpanded ? '收起' : `展开其余 ${additional} 项`;
+    const focused = list.contains(document.activeElement) ? document.activeElement.dataset.id : '';
+    const visible = remindersExpanded ? reminders : reminders.slice(0, reminderLimit);
+    list.replaceChildren(...visible.map(item => {
+      const row = make('li');
+      const button = make('button', 'course-reminder');
+      button.type = 'button'; button.dataset.action = 'focus_course_reminder'; button.dataset.id = item.id;
+      const copy = make('span', 'course-reminder-copy');
+      const title = make('strong', '', item.title);
+      title.title = item.title;
+      copy.append(title);
+      if (item.detail) {
+        const detail = make('small', '', item.detail);
+        detail.title = item.detail;
+        copy.append(detail);
+      }
+      const reasons = make('span', 'course-reminder-reasons');
+      if (item.deadline) {
+        const date = new Date(item.deadline * 1000);
+        const due = make('time', '', reminderTime.format(date) + ' 截止'); due.dateTime = date.toISOString();
+        reasons.append(due);
+      }
+      if (item.upload) reasons.append(make('span', '', '需上传文件'));
+      if (item.review) reasons.append(make('span', '', '待核对'));
+      button.append(copy, reasons, icon('chevron'));
+      row.append(button);
+      return row;
+    }));
+    if (focused) Array.from(list.querySelectorAll('button')).find(button => button.dataset.id === focused)?.focus();
+  }
+
+  function focusCourseReminder(id) {
+    const s = ui.snapshot, reminder = courseReminders(s).find(row => row.id === id);
+    if (!reminder) return;
+    let destination;
+    if (reminder.review || (reminder.inInventory && (reminder.upload || !reminder.queueId))) {
+      navigate('browser', true);
+      assessmentKeySettings = false;
+      assessmentTab = reminder.review ? 'review' : 'tasks';
+      $('assessment-panel').hidden = false;
+      $('browser-assessment-tools').setAttribute('aria-expanded', 'true');
+      renderAssessment();
+      requestBrowserLayout();
+      if (reminder.review) destination = $('assessment-review-tab');
+      else {
+        destination = Array.from($('assessment-tasks').querySelectorAll('.assessment-task')).find(row => row.dataset.id === id);
+        const group = destination?.closest('details');
+        if (group) group.open = true;
+      }
+    } else {
+      const task = s.tasks.find(row => asText(row.id) === reminder.queueId);
+      if (!task) return;
+      const changed = selectTaskGroup(taskAutomatic(task) ? 'automatic' : 'manual');
+      ui.taskSearch = '';
+      $('task-search').value = '';
+      navigate('tasks', true);
+      renderTasks(true);
+      destination = taskNodes.get(reminder.queueId);
+      if (changed) saveTaskFilters();
+    }
+    if (!destination) return;
+    if (!destination.matches('button')) destination.tabIndex = -1;
+    destination.focus({preventScroll: true});
+    destination.scrollIntoView({block: 'nearest'});
+  }
+
+  function renderCourseYear(courses) {
+    const years = new Set(courses.map(openingYear));
+    if (selectedYear && !years.has(selectedYear)) selectedYear = '';
+    const yearIds = ['', ...Array.from(years).filter(id => id !== 'unknown').sort().reverse()];
+    if (years.has('unknown')) yearIds.push('unknown');
+    const yearKey = fingerprint(yearIds);
+    const menu = $('course-year-menu');
+    let previousFocus;
     if (yearKey !== yearOptionsKey) {
       yearOptionsKey = yearKey;
-      const menu = [];
-      for (const id of ['', ...yearIds]) {
-        const label = id === 'unknown' ? '日期未提供' : id || '全部年份';
-        menu.push(new Option(label, id));
-      }
-      $('course-year').replaceChildren(...menu);
+      previousFocus = menu.contains(document.activeElement) ? document.activeElement.dataset.courseYear : undefined;
+      menu.replaceChildren(...yearIds.map(year => {
+        const option = make('button');
+        option.type = 'button';
+        option.tabIndex = -1;
+        option.dataset.courseYear = year;
+        option.setAttribute('role', 'menuitemradio');
+        option.setAttribute('aria-checked', 'false');
+        option.append(make('span', '', yearLabel(year)), icon('check'));
+        return option;
+      }));
     }
-    $('course-year').value = selectedYear;
-    const matchesYear = course => !selectedYear || (openingYear(course) || 'unknown') === selectedYear;
+    const options = Array.from(menu.children);
+    const checked = menu.querySelector('[aria-checked="true"]');
+    const selected = options.find(option => option.dataset.courseYear === selectedYear);
+    if (selected !== checked) {
+      checked?.setAttribute('aria-checked', 'false');
+      selected.setAttribute('aria-checked', 'true');
+    }
+    if (previousFocus !== undefined && !menu.hidden) {
+      (options.find(option => option.dataset.courseYear === previousFocus) || selected).focus({preventScroll: true});
+    }
+    setText('course-year-label', yearLabel(selectedYear));
+    const label = '开课年份：' + yearLabel(selectedYear);
+    if ($('course-year').getAttribute('aria-label') !== label) $('course-year').setAttribute('aria-label', label);
+    positionCatalogMenu();
+  }
+
+  function renderCourses(force = false) {
+    const s = ui.snapshot; if (!s || (ui.page !== 'courses' && !force)) return;
+    renderCourseYear(s.courses);
+    const matchesYear = course => !selectedYear || openingYear(course) === selectedYear;
     const query = ui.courseSearch.trim().toLocaleLowerCase();
     const matches = s.courses.filter(c => matchesYear(c) &&
       [c.name, c.class_name].some(value => asText(value).toLocaleLowerCase().includes(query)));
@@ -705,7 +1135,9 @@
     setText('course-selected-count', matches.filter(c => c.selected).length);
     const courses = matches.filter(c =>
       (ui.courseFilter === 'all' || (ui.courseFilter === 'current' && (c.current || c.status === '进行中')) || (ui.courseFilter === 'selected' && c.selected)));
-    const hash = fingerprint([courses, locked(), ui.courseFilter, ui.courseSearch, s.empty.courses, s.account.logged_in]);
+    const selectionLocked = Boolean(s.state.selection_locked ?? s.state.busy);
+    const selectionDisabled = selectionLocked || ui.pending;
+    const hash = fingerprint([courses, selectionLocked, selectionDisabled, ui.courseFilter, ui.courseSearch, s.empty.courses, s.account.logged_in]);
     if (!force && fingerprints.courses === hash) return;
     fingerprints.courses = hash;
     setText('course-visible-count', courses.length + ' 门');
@@ -719,10 +1151,10 @@
       if (!node) { node = createCourseNode(course); courseNodes.set(key, node); }
       const parts = node._parts;
       node.classList.toggle('is-selected', Boolean(course.selected));
-      node.classList.toggle('is-disabled', locked());
-      node.disabled = locked();
-      node.setAttribute('aria-checked', String(Boolean(course.selected)));
-      node.setAttribute('aria-label', `${asText(course.name)}，${course.selected ? '已选择' : '未选择'}，${asText(course.status || '时间未知')}`);
+      node.classList.toggle('is-disabled', selectionDisabled);
+      parts.check.disabled = selectionLocked;
+      parts.check.setAttribute('aria-disabled', String(selectionDisabled));
+      parts.check.setAttribute('aria-checked', String(Boolean(course.selected)));
       node.title = `${asText(course.name)}\n开课：${asText(course.start_date || '未提供')}\n结课：${asText(course.end_date || '未提供')}${course.class_name ? '\n' + course.class_name : ''}${course.message ? '\n' + course.message : ''}`;
       parts.title.textContent = asText(course.name || '未命名课程');
       parts.group.textContent = asText(course.class_name);
@@ -731,6 +1163,7 @@
       parts.end.textContent = dateShort(course.end_date);
       const hasStart = parts.start.textContent !== '时间未提供';
       const hasEnd = parts.end.textContent !== '时间未提供';
+      parts.end.hidden = !hasEnd;
       parts.separator.textContent = hasStart && hasEnd ? ' – ' : '';
       if (!hasStart || !hasEnd) {
         parts.start.textContent = hasStart ? parts.start.textContent + ' 开课' : hasEnd ? '截至' : '未公布起止时间';
@@ -738,6 +1171,7 @@
       }
       parts.status.className = 'pill' + (course.current || course.status === '进行中' ? ' current' : course.status === '未开课' ? ' future' : '');
       parts.status.textContent = asText(course.status || '时间未知');
+      renderCourseTasks(parts, course);
       // Move only rows whose position actually changed. Unchanged snapshots do
       // not replace focused checkbox nodes or restart their selection animation.
       if (container.children[index] !== node) container.insertBefore(node, container.children[index] || null);
@@ -780,30 +1214,68 @@
     if (ui.taskType === 'failed' || ui.taskType === 'needs_adapter') return task.status === ui.taskType;
     return kind === ui.taskType;
   }
+
+  function selectTaskGroup(group) {
+    taskGroup = group;
+    const changed = ui.taskType !== 'all';
+    ui.taskType = 'all';
+    $('task-type').value = 'all';
+    return changed;
+  }
+
+  function openUnfinishedTasks(group) {
+    if (loginGate()) return;
+    const changedType = selectTaskGroup(group);
+    const changedStatus = !ui.unfinishedOnly;
+    ui.taskSearch = '';
+    $('task-search').value = '';
+    ui.unfinishedOnly = true;
+    $('unfinished-only').checked = true;
+    if (ui.page === 'tasks' && !$('page-tasks').hidden) renderTasks(true);
+    else navigate('tasks', true);
+    const heading = $('tasks-title');
+    heading.focus({preventScroll: true});
+    heading.scrollIntoView({block: 'start'});
+    if (changedType || changedStatus) saveTaskFilters();
+  }
+
+  function matchesTaskFilters(task, query) {
+    return (taskGroup === 'all' || (taskAutomatic(task) ? 'automatic' : 'manual') === taskGroup) &&
+      (!ui.unfinishedOnly || taskUnfinished(task)) && matchesTaskType(task) &&
+      `${asText(task.title)} ${asText(task.course_name)}`.toLocaleLowerCase().includes(query);
+  }
+
   function renderTasks(force = false) {
     const s = ui.snapshot; if (!s || (ui.page !== 'tasks' && !force)) return;
     const accountScope = fingerprint([s.site.url, s.account, s.courses.filter(c => c.selected).map(c => c.id).sort()]);
     if (accountScope !== taskAccountScope) { selectedTasks.clear(); taskAccountScope = accountScope; }
-    const visible = s.tasks.filter(t => !taskHidden(t));
+    const visible = queueTasks(s);
     const eligible = new Set(visible.filter(taskSelectable).map(t => asText(t.id)));
     if (!locked()) for (const key of selectedTasks) if (!eligible.has(key)) selectedTasks.delete(key);
     const query = ui.taskSearch.toLocaleLowerCase();
-    const tasks = visible.filter(t => (taskAutomatic(t) ? 'automatic' : 'manual') === taskGroup && `${asText(t.title)} ${asText(t.course_name)}`.toLocaleLowerCase().includes(query) && matchesTaskType(t) && (!ui.unfinishedOnly || t.status !== 'completed'));
-    const hash = fingerprint([tasks, locked(), ui.taskType, ui.taskSearch, ui.unfinishedOnly, s.empty.tasks, taskGroup, [...selectedTasks], visible.length]);
+    const filteredByStatus = ui.unfinishedOnly ? visible.filter(taskUnfinished) : visible;
+    const automaticCount = filteredByStatus.filter(taskAutomatic).length;
+    const tasks = filteredByStatus.filter(t => matchesTaskFilters(t, query));
+    const hash = fingerprint([tasks, locked(), ui.taskType, ui.taskSearch, ui.unfinishedOnly, s.empty.tasks, taskGroup, [...selectedTasks], filteredByStatus.length, automaticCount]);
     if (!force && fingerprints.tasks === hash) return;
     fingerprints.tasks = hash;
     setText('task-visible-count', tasks.length + ' 项');
-    setText('task-auto-count', visible.filter(taskAutomatic).length);
-    setText('task-manual-count', visible.filter(t => !taskAutomatic(t)).length);
+    setText('task-all-count', filteredByStatus.length);
+    setText('task-auto-count', automaticCount);
+    setText('task-manual-count', filteredByStatus.length - automaticCount);
     setText('task-selection-count', `已勾选 ${selectedTasks.size} 项 · 按勾选顺序执行`);
-    $('task-selection-bar').hidden = taskGroup !== 'automatic';
+    $('task-selection-bar').hidden = taskGroup === 'manual';
     $('run-selected').disabled = locked() || !selectedTasks.size;
     $('task-select-visible').disabled = locked() || !tasks.some(taskSelectable);
     $('task-clear-selected').disabled = locked() || !selectedTasks.size;
     document.querySelectorAll('[data-task-group]').forEach(b => {
-      const active = b.dataset.taskGroup === taskGroup; b.classList.toggle('is-active', active); b.setAttribute('aria-selected', String(active));
+      const active = b.dataset.taskGroup === taskGroup;
+      b.classList.toggle('is-active', active);
+      b.setAttribute('aria-selected', String(active));
+      b.tabIndex = active ? 0 : -1;
     });
     const container = $('task-list'), validIds = new Set(s.tasks.map((t) => asText(t.id))), displayedIds = new Set(tasks.map((t) => asText(t.id)));
+    container.setAttribute('aria-labelledby', 'task-tab-' + taskGroup);
     for (const [key, node] of taskNodes) if (!validIds.has(key)) { node.remove(); taskNodes.delete(key); }
     for (const child of Array.from(container.children)) if (!displayedIds.has(child.dataset.id)) child.remove();
     tasks.forEach((task, index) => {
@@ -811,7 +1283,7 @@
       if (!node) { node = createTaskNode(task); taskNodes.set(key, node); }
       const p = node._parts, symbol = task.type === 'video' ? 'video' : task.type === 'slides' ? 'slides' : 'file';
       const selectable = taskSelectable(task);
-      p.pick.hidden = taskGroup !== 'automatic'; p.pick.disabled = locked() || !selectable;
+      p.pick.hidden = !taskAutomatic(task); p.pick.disabled = locked() || !selectable;
       p.pick.checked = selectedTasks.has(key); p.pick.setAttribute('aria-label', '选择任务：' + asText(task.title));
       p.order.textContent = selectedTasks.has(key) ? String([...selectedTasks].indexOf(key) + 1) : '';
       p.run.hidden = !selectable; p.run.disabled = locked();
@@ -1054,8 +1526,11 @@
 
   function navigate(page, immediate = false) {
     if (loginGate()) return;
-    if (!pageNames[page] || page === ui.page) return;
-    const oldPage = $('page-' + ui.page), nextPage = $('page-' + page), token = ++ui.navigationToken;
+    if (!pageNames[page]) return;
+    const nextPage = $('page-' + page);
+    if (page === ui.page && (!immediate || !nextPage.hidden)) return;
+    closeCatalogMenu();
+    const oldPage = $('page-' + ui.page), token = ++ui.navigationToken;
     ui.page = page;
     if (ui.snapshot) renderHeader();
     // Hidden pages do not consume DOM work for every background snapshot.
@@ -1090,7 +1565,7 @@
   }
   function closeMenu() { $('more-menu').hidden = true; $('more-trigger').setAttribute('aria-expanded', 'false'); }
   function openSettings() {
-    closeMenu(); ui.modalReturnFocus = document.activeElement;
+    closeMenu(); closeCatalogMenu(); ui.modalReturnFocus = document.activeElement;
     $('site-url').value = ui.snapshot ? ui.snapshot.site.url || '' : '';
     setText('site-error', ''); renderHistory(); $('settings-overlay').hidden = false; syncDisabled();
     setTimeout(() => { if (!$('site-url').disabled) $('site-url').focus(); else $('settings-overlay').querySelector('[data-action="close_settings"]').focus(); }, 80);
@@ -1130,23 +1605,30 @@
       const remaining = Math.max(0, 280 - (performance.now() - startTime));
       if (remaining) await new Promise((resolve) => setTimeout(resolve, remaining));
       ui.pending = false; syncDisabled();
-      if (!typingWindow) { renderCourses(); renderTasks(); }
+      if (!typingWindow) { renderCourses(); renderTasks(); flushTaskFilters(); }
     }
   }
 
   async function handleAction(action, target) {
+    if (action === 'open_unfinished_tasks') { openUnfinishedTasks(target.dataset.overviewGroup); return; }
+    if (action === 'focus_course_reminder') { focusCourseReminder(target.dataset.id); return; }
     if (action === 'assessment_toggle') {
       const panel = $('assessment-panel');
       const launch = $('browser-assessment-tools');
       panel.hidden = !panel.hidden;
       launch.setAttribute('aria-expanded', String(!panel.hidden));
       if (panel.hidden) {
+        collapsedReviewId = activeReviewId;
         $('assessment-key').value = '';
         launch.focus();
+      } else if (activeReviewId && activeReviewId !== collapsedReviewId) {
+        assessmentTab = 'review';
       }
       renderAssessment();
       requestBrowserLayout();
-      if (!panel.hidden) await sendAction('assessment_console');
+      if (!panel.hidden && !assessmentConsoleInitialized) {
+        assessmentConsoleInitialized = Boolean((await sendAction('assessment_console'))?.ok);
+      }
       return;
     }
     if (action === 'assessment_key_settings') {
@@ -1155,25 +1637,35 @@
       if (!$('assessment-key-form').hidden) $('assessment-key').focus();
       return;
     }
-    if (action === 'assessment_tab_chat' || action === 'assessment_tab_tasks') {
-      assessmentTab = action === 'assessment_tab_chat' ? 'chat' : 'tasks';
+    if (['assessment_tab_chat', 'assessment_tab_tasks', 'assessment_tab_review'].includes(action)) {
+      assessmentTab = action.slice('assessment_tab_'.length);
+      renderAssessment();
+      return;
+    }
+    if (action === 'assessment_locate_question' || action === 'assessment_retry_question') {
+      const retrying = action === 'assessment_retry_question';
+      const scope = { id: target.dataset.id, receipt_id: target.dataset.receiptId };
+      const result = await sendAction(action, retrying ? { ...scope, ...assessmentOptions() } : scope);
+      assessmentFeedback = result?.ok ? '' : result?.message || (retrying ? '未能重试这道题。' : '未能定位这道题。');
       renderAssessment();
       return;
     }
     if (action === 'assessment_select_task') {
+      const previousReviewId = activeReviewId;
       assessmentFeedback = '正在进入所选任务…';
       renderAssessment();
       const result = await sendAction(action, { ...assessmentOptions(), id: target.dataset.id });
       assessmentFeedback = result?.ok ? '' : result?.message || '任务未能启动，请稍后重试。';
-      if (result?.ok) assessmentTab = 'chat';
+      if (result?.ok) assessmentTab = activeReviewId && activeReviewId !== previousReviewId ? 'review' : 'chat';
       renderAssessment();
       return;
     }
     if (action === 'assessment_run_current') {
+      const previousReviewId = activeReviewId;
       const result = await sendAction(action, assessmentOptions());
       assessmentFeedback = result?.ok ? '' : result?.message || '操作未能启动，请重试。';
       if (result?.ok) {
-        assessmentTab = 'chat';
+        assessmentTab = activeReviewId && activeReviewId !== previousReviewId ? 'review' : 'chat';
       }
       renderAssessment();
       return;
@@ -1188,8 +1680,8 @@
       if (action === 'task_clear_selected') { selectedTasks.clear(); renderTasks(true); return; }
       if (action === 'task_select_visible') {
         const query = ui.taskSearch.toLocaleLowerCase();
-        ui.snapshot.tasks.filter(t => !taskHidden(t) && taskSelectable(t) && matchesTaskType(t) &&
-          `${asText(t.title)} ${asText(t.course_name)}`.toLocaleLowerCase().includes(query)).forEach(t => selectedTasks.add(asText(t.id)));
+        queueTasks(ui.snapshot).filter(t => taskSelectable(t) && matchesTaskFilters(t, query))
+          .forEach(t => selectedTasks.add(asText(t.id)));
         renderTasks(true); return;
       }
       await sendAction('start_tasks', { ids: action === 'run_task' ? [target.dataset.id] : [...selectedTasks] }); return;
@@ -1208,7 +1700,8 @@
   // A short tap can finish between paints. Start release feedback on activation
   // so mouse, touch and keyboard get the same spring without delaying actions.
   document.addEventListener('click', event => {
-    const button = event.target.closest?.('button:not(:disabled,.window-control)');
+    const card = event.target.closest?.('.course-card');
+    const button = card ? (locked() ? null : card) : event.target.closest?.('button:not(:disabled,.window-control)');
     if (!button || reduceMotion.matches || !event.isTrusted) return;
     button.getAnimations().filter(a => a.id === 'button-release').forEach(a => a.cancel());
     button.animate([
@@ -1218,11 +1711,20 @@
   }, true);
   document.addEventListener('click', (event) => {
     const tab = event.target.closest('[data-task-group]');
-    if (tab) { taskGroup = tab.dataset.taskGroup; ui.taskType = 'all'; $('task-type').value = 'all'; renderTasks(true); return; }
+    if (tab) { activateTaskTab(tab); return; }
     const speedPreset = event.target.closest('[data-typing-speed]');
     if (speedPreset && !speedPreset.disabled) { $('typing-speed').value = speedPreset.dataset.typingSpeed; ui.typingSpeedDirty = true; updateTypingSpeed(); if (ui.snapshot && ['running', 'paused'].includes(ui.snapshot.typing.phase)) sendAction('typing_speed', { speed: number($('typing-speed').value, 20) }); return; }
     const course = event.target.closest('.course-card');
-    if (course && !course.disabled && ui.snapshot) { const entry = ui.snapshot.courses.find((c) => asText(c.id) === course.dataset.id); if (entry) sendAction('select_course', { id: course.dataset.id, selected: !entry.selected }); return; }
+    if (course) {
+      if (!locked() && ui.snapshot) {
+        const entry = ui.snapshot.courses.find(c => asText(c.id) === course.dataset.id);
+        if (entry) {
+          course._parts.check.focus({preventScroll: true});
+          sendAction('select_course', {id: course.dataset.id, selected: !entry.selected});
+        }
+      }
+      return;
+    }
     const page = event.target.closest('[data-page]'); if (page) { navigate(page.dataset.page); return; }
     const action = event.target.closest('[data-action]'); if (action && !action.disabled) { handleAction(action.dataset.action, action); return; }
     const courseFilter = event.target.closest('[data-course-filter]');
@@ -1242,19 +1744,91 @@
     if (event.target === $('settings-overlay')) closeSettings();
     if (!event.target.closest('.hero-actions')) closeMenu();
   });
-  const bulkSelect = document.querySelector('.bulk-select');
-  $('course-year').addEventListener('change', event => {
-    selectedYear = event.target.value;
-    renderCourses(true);
-  });
-  document.addEventListener('click', event => {
-    if (bulkSelect.open && (!bulkSelect.contains(event.target) || event.target.closest('.filter-actions button'))) bulkSelect.open = false;
-  }, true);
-  bulkSelect.addEventListener('keydown', event => {
-    if (event.key === 'Escape') {
-      bulkSelect.open = false;
-      bulkSelect.querySelector('summary').focus();
+  const catalogScroll = document.querySelector('.main-content');
+  let activeCatalogMenu = null;
+
+  function closeCatalogMenu(restoreFocus = false) {
+    if (!activeCatalogMenu) return false;
+    const {trigger, menu} = activeCatalogMenu;
+    activeCatalogMenu = null;
+    trigger.setAttribute('aria-expanded', 'false');
+    menu.hidden = true;
+    if (restoreFocus) trigger.focus({preventScroll: true});
+    return true;
+  }
+
+  function positionCatalogMenu() {
+    if (!activeCatalogMenu) return;
+    const {trigger, menu} = activeCatalogMenu;
+    const viewport = catalogScroll.getBoundingClientRect();
+    const anchor = trigger.getBoundingClientRect();
+    if (anchor.bottom <= viewport.top || anchor.top >= viewport.bottom) {
+      closeCatalogMenu();
+      return;
     }
+    const spaceBelow = viewport.bottom - anchor.bottom - 8;
+    const spaceAbove = anchor.top - viewport.top - 8;
+    const above = spaceBelow < Math.min(menu.scrollHeight + 2, 240) && spaceAbove > spaceBelow;
+    menu.toggleAttribute('data-above', above);
+    menu.style.setProperty('--catalog-popover-space', Math.floor(above ? spaceAbove : spaceBelow) + 'px');
+  }
+
+  document.querySelectorAll('.catalog-control').forEach(control => {
+    const trigger = control.querySelector('.catalog-trigger');
+    const menu = control.querySelector('.catalog-popover');
+    const items = () => Array.from(menu.querySelectorAll('button:not(:disabled)'));
+    const open = (last = false) => {
+      closeCatalogMenu();
+      closeMenu();
+      activeCatalogMenu = {trigger, menu};
+      menu.hidden = false;
+      trigger.setAttribute('aria-expanded', 'true');
+      positionCatalogMenu();
+      if (menu.hidden) return;
+      const options = items();
+      const target = last ? options.at(-1) : menu.querySelector('[aria-checked="true"]') || options[0];
+      (target || menu).focus({preventScroll: true});
+      target?.scrollIntoView({block: 'nearest'});
+    };
+    trigger.addEventListener('click', () => {
+      if (menu.hidden) open();
+      else closeCatalogMenu(true);
+    });
+    control.addEventListener('keydown', event => {
+      if (event.key === 'Tab' && !menu.hidden) closeCatalogMenu(true);
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      if (menu.hidden && !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+      event.preventDefault();
+      if (menu.hidden) { open(event.key === 'ArrowUp'); return; }
+      const options = items(), index = options.indexOf(document.activeElement);
+      if (!options.length) return;
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      const start = index < 0 && step < 0 ? 0 : index;
+      const next = event.key === 'Home' ? 0 : event.key === 'End' ? options.length - 1 :
+        (start + step + options.length) % options.length;
+      options[next].focus();
+    });
+    menu.addEventListener('click', event => {
+      const option = event.target.closest('button:not(:disabled)');
+      if (!option) return;
+      closeCatalogMenu(true);
+      if (option.hasAttribute('data-course-year')) {
+        selectedYear = option.dataset.courseYear;
+        renderCourses();
+      }
+    });
+  });
+  catalogScroll.addEventListener('scroll', positionCatalogMenu, {passive: true});
+  window.addEventListener('resize', positionCatalogMenu);
+  document.addEventListener('pointerdown', event => {
+    if (activeCatalogMenu && !activeCatalogMenu.trigger.parentElement.contains(event.target)) closeCatalogMenu();
+  });
+  document.addEventListener('focusin', event => {
+    if (activeCatalogMenu && !activeCatalogMenu.trigger.parentElement.contains(event.target)) closeCatalogMenu();
+  });
+  $('course-reminders-toggle').addEventListener('click', () => {
+    remindersExpanded = !remindersExpanded;
+    renderCourseReminders();
   });
   $('primary-button').addEventListener('click', () => sendAction('primary'));
   $('browser-address-form').addEventListener('submit', event => {
@@ -1356,7 +1930,9 @@
   new ResizeObserver(requestBrowserLayout).observe($('browser-viewport'));
   new MutationObserver(requestBrowserLayout).observe($('settings-overlay'), { attributes: true, attributeFilter: ['hidden'] });
   window.addEventListener('resize', requestBrowserLayout);
-  document.addEventListener('scroll', requestBrowserLayout, true);
+  document.addEventListener('scroll', event => {
+    if (!event.target.closest?.('#assessment-panel')) requestBrowserLayout();
+  }, true);
   $('window-titlebar').addEventListener('dblclick', (event) => {
     if (event.target.closest('button,input,textarea,select,a,[contenteditable]')) return;
     if (event.target.closest('.pywebview-drag-region')) { event.preventDefault(); sendWindowAction('window_toggle_maximize'); }
@@ -1373,14 +1949,45 @@
   $('typing-source').addEventListener('input', updateTypingSource);
   $('typing-speed').addEventListener('input', () => { ui.typingSpeedDirty = true; updateTypingSpeed(); });
   $('typing-speed').addEventListener('change', () => { if (ui.snapshot && ['running', 'paused'].includes(ui.snapshot.typing.phase)) sendAction('typing_speed', { speed: number($('typing-speed').value, 20) }); });
-  const taskFilterChanged = () => { ui.taskType = $('task-type').value; ui.unfinishedOnly = $('unfinished-only').checked; renderTasks(); if (ui.connected && !ui.pending) sendAction('task_filter', { type: ui.taskType, unfinished_only: ui.unfinishedOnly }); };
+  function flushTaskFilters() {
+    if (!taskFiltersDirty || !ui.connected || ui.pending) return;
+    taskFiltersDirty = false;
+    sendAction('task_filter', { type: ui.taskType, unfinished_only: ui.unfinishedOnly });
+  }
+  function saveTaskFilters() {
+    taskFiltersDirty = true;
+    flushTaskFilters();
+  }
+  function activateTaskTab(tab) {
+    const changed = selectTaskGroup(tab.dataset.taskGroup);
+    renderTasks(true);
+    if (changed) saveTaskFilters();
+  }
+  function taskFilterChanged() {
+    ui.taskType = $('task-type').value;
+    ui.unfinishedOnly = $('unfinished-only').checked;
+    renderTasks();
+    saveTaskFilters();
+  }
   $('task-type').addEventListener('change', taskFilterChanged); $('unfinished-only').addEventListener('change', taskFilterChanged);
+  document.querySelector('.task-tabs').addEventListener('keydown', (event) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    const tabs = [...event.currentTarget.querySelectorAll('[data-task-group]')];
+    const current = tabs.indexOf(event.target);
+    if (current === -1) return;
+    event.preventDefault();
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 :
+      (current + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+    activateTaskTab(tabs[next]);
+    tabs[next].focus();
+  });
   $('site-form').addEventListener('submit', (event) => { event.preventDefault(); if (locked()) return; const url = $('site-url').value.trim(); if (!url) { setText('site-error', '请输入学校使用的雨课堂主页地址。'); return; } sendAction('switch_site', { url }); });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       // Close a foreground layer first. Escape never edits or clears the local
       // draft, and only active typing operations receive the stop shortcut.
       if (!$('settings-overlay').hidden) { event.preventDefault(); closeSettings(); return; }
+      if (closeCatalogMenu(true)) { event.preventDefault(); return; }
       if (!$('more-menu').hidden) { event.preventDefault(); closeMenu(); return; }
       if ((typingWindow || ui.page === 'tools') && ui.snapshot) {
         const phase = ui.snapshot.typing.phase;

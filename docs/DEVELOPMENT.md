@@ -1,165 +1,94 @@
 # 开发与打包
 
-## 开发环境
+## 本地运行
 
-0.8.0 的验证环境是 Windows 11 x64、Python 3.12.10、Microsoft Edge 和已安装的 Microsoft Edge WebView2 Runtime。推荐独立虚拟环境，运行路径使用项目根目录。缺少 WebView2 时先从 [Microsoft 官方页面](https://developer.microsoft.com/en-us/microsoft-edge/webview2/consumer/)安装 Evergreen WebView2 Runtime。
+使用 Windows 10/11 x64、Python 3.12、Microsoft Edge 和 Evergreen WebView2 Runtime。Python 安装需包含 Tcl/Tk。Playwright 使用已安装的 Edge，桌面默认由 pywebview 的 `edgechromium` 渲染器加载。[WebView2 下载](https://developer.microsoft.com/en-us/microsoft-edge/webview2/consumer/)
+
+在源码根目录运行：
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
-.\.venv\Scripts\python.exe -m pytest -q tests
 .\.venv\Scripts\python.exe main.py --self-check
-.\.venv\Scripts\python.exe main.py
-```
-
-测试含真实 Edge、本地 HTTP 模拟站和桌面 GUI 检查，因此需要能启动图形界面的 Windows 会话。模拟测试不需要真实雨课堂账号。
-
-默认桌面使用 `pywebview==6.2.1`，指定 `edgechromium` 渲染器。课程、任务、日志、其他功能和设置均由本地 HTML/CSS/JavaScript 渲染：半透明背景结合 `backdrop-filter`，使彩色背景透过各面板；CSS 负责悬停、按压、页面过渡与勾选动画，并支持 `prefers-reduced-motion`。0.7.0 的课程名称采用 18px，日期和状态采用 12px，提升对比度并允许名称完整换行。
-
-`gui/web_assets.py` 将可信的 HTML/CSS/JavaScript 内联后交给窗口加载，界面不依赖 CDN，也不把源码、登录目录或数据库所在目录公开为静态 HTTP 目录。`window.expose` 只暴露 `snapshot()` 与 `action()` 两个桥接接口，不把整个控制器或 Store 暴露给 JavaScript。
-
-Tkinter/Pillow 保留给兼容排查和启动错误提示。`main.py --classic` 只用于开发排查旧界面，不是日常用户的主流程。安装 Python 时请保留 Tcl/Tk 组件。
-
-只预览界面、不打开浏览器或读取本机学习记录时，可运行虚构数据演示：
-
-```powershell
 .\.venv\Scripts\python.exe main.py --demo
+.\.venv\Scripts\python.exe -m pytest -q tests
 ```
 
-## 项目结构
-
-```text
-RainClassroomBot/
-├── main.py                  # GUI 入口与自检
-├── worker.py                # 独立工作进程
-├── browser/
-│   ├── edge_manager.py      # 持久化 Edge 生命周期
-│   ├── site_adapter.py      # 课程、任务、进度与页面入口适配
-│   ├── manual_typing.py     # 原始元素绑定、逐字输入、焦点及导航保护
-│   └── visibility.py        # 验证框实际可见性
-├── core/                    # 配置、数据存储、课程、类型、站点与日志
-├── task/                    # 扫描、调度、执行
-├── handler/                 # 视频、原生倍速、图文、PPT
-├── recovery/watchdog.py     # 工作进程心跳与恢复
-├── gui/
-│   ├── web_interface.py     # 快照/动作桥接、选课与异步切站关闭
-│   ├── web_assets.py        # 内联本地界面资源，无外部 CDN
-│   ├── window_frame.py      # 绑定窗口的原生控制、工作区与尺寸约束
-│   ├── assets/              # 官网原始 PNG、Windows ICO 与来源记录
-│   ├── web/
-│   │   ├── index.html      # 统一桌面结构与图标
-│   │   ├── app.css         # 半透明玻璃、背景模糊与交互动画
-│   │   └── app.js          # 快照同步、筛选与动作反馈
-│   ├── interface.py        # --classic 开发兼容界面
-│   └── glass.py            # 开发兼容界面绘制组件
-├── config/config.yaml       # 默认配置
-├── tests/                   # 本地模拟站及回归测试
-├── scripts/                 # 发行辅助脚本
-├── docs/                    # 教程与演示图
-└── build.ps1                # 测试并构建 Windows onedir 包
-```
-
-GUI 与浏览器工作进程分离，通过本地 SQLite 交换学习状态和操作意图；SQLite 保存账号、课程选择、任务、尝试次数及完成证据。手动打字的正文使用当前工作进程专属的内存队列传递，SQLite 仅保存目标摘要、阶段与计数。守护监控心跳并限制重启频率。多站点使用独立运行目录。
-
-WebView 的桥接调用可能并发到达，动作通过锁串行检查选课范围与当前状态；快照在一次读取事务中获取账号、目录、所选任务与日志，再转换为前端字段白名单。切站、恢复和退出使用后台线程，等待守护退出时不持有界面操作锁。必须先退出旧工作进程，再创建新站工作进程；中途关闭、写配置失败或新守护启动失败都需清理新进程并保持可恢复状态。
-
-修改交互流程时，请使用临时 Store 和虚构课程进行界面测试，并验证开始、暂停、继续、改选课程、扫描失败和切站状态。工作进程尚未停止时，不得允许更改当前执行范围。主按钮发出操作意图，是否需要扫描由工作进程根据当前账号和选课范围判断；不要在 GUI 的定时刷新中绕过扫描直接执行任务。
-
-## 内置标题栏与图标
-
-0.8.0 的默认 WebView 工作台使用 `frameless=True`、`easy_drag=False`、`resizable=True`。HTML 的 44px 玻璃标题栏在右上角从左到右提供黄色最小化、绿色最大化/还原、红色关闭按钮，仅空白拖动区使用 `pywebview-drag-region`；`DRAG_REGION_DIRECT_TARGET_ONLY` 防止拖动区域内的按钮和表单交互带动整个窗口。双击空白区调用最大化切换，窗口四边与四角提供八方向缩放入口。
-
-`gui/window_frame.py` 的 `WindowFrame` 只控制 `bind_window` 绑定的工作台窗口。`snapshot.window` 返回 `maximized` 和 `native_controls`，前端据此显示最大化/还原状态，并在原生窗口初始化前禁用窗口按钮。原生控件的操作参数白名单为：
-
-| 动作 | 参数 / 行为 |
+| 入口 | 用途 |
 |---|---|
-| `window_close` | 不接受参数，调用原有 `WebInterface.close()`，停止、保存和清理后销毁窗口 |
-| `window_minimize` | 不接受参数，最小化工作台，不修改学习操作意图 |
-| `window_toggle_maximize` | 不接受参数，按当前窗口状态最大化或还原 |
-| `window_resize` | 仅接受 `{edge}`，值为 `n`、`s`、`e`、`w`、`ne`、`nw`、`se`、`sw` |
+| `main.py` | 启动桌面工作台。点击登录才创建学习浏览器并读取课程 |
+| `main.py --self-check` | 加载配置并检查依赖导入。验证范围为本机配置与 Python 依赖 |
+| `main.py --demo` | 用临时数据库和虚构记录运行工作台 |
+| `main.py --opaque` | 使用内置背景，排查原生桌面透明效果 |
+| `main.py --classic` | 运行 Tkinter/Pillow 兼容界面并启动独立 Edge 工作进程 |
+| `install.ps1`、`start.cmd` | 建立源码运行环境并用其启动工作台 |
+| `worker.py` | 由守护线程启动的独立工作进程，通过 `worker_entry` 进入异步循环 |
 
-页面不能提交任意 HWND、PID、屏幕坐标或窗口尺寸。原生操作在所绑定 WinForms 窗口的 GUI 线程执行，窗口缩放交由 Windows 处理；最大化依据当前显示器工作区域，保留任务栏和界面最小尺寸。关闭必须复用原有异步工作进程清理流程，不能直接退出进程或调用全局结束 Edge。最小化仍执行当前学习任务，主动暂停需使用学习主按钮。
+## 源码目录
 
-图标位于 `gui/assets/yuketang.png` 和 `yuketang.ico`。PNG 是官网指定 favicon 的原始 64 × 64 响应，图形内容未改；ICO 将同一图片转为 Windows 所需容器及尺寸。标题栏和侧栏使用 PNG，窗口、任务栏、启动提示与 exe 使用 ICO；资产随程序加载，不在运行时下载。`icon_path()` 同时支持源码目录和 PyInstaller 的 `_MEIPASS` 资源路径，`set_app_id()` 为 Windows 任务栏设置本助手应用标识。来源与文件校验值见 [ICON_SOURCE.md](../gui/assets/ICON_SOURCE.md)，标识归原权利人所有，本项目为独立工具。
-
-修改窗口控制后，在真实 Windows 桌面验证三色按钮、标题栏拖动/双击、八方向缩放、最大化工作区域、最小尺寸、图标和优雅退出；本地 HTML 预览只能验证前端交互，不能替代这些原生窗口检查。最终源码与冻结 exe 的验证范围见 [VALIDATION.md](../VALIDATION.md)。
-
-## 指定文本框打字的实现与约束
-
-`browser/manual_typing.py` 的 `ManualTyping` 只使用本助手的 `EdgeManager.context`。选择模式在受管理网页及其 iframe 中安装临时标记，用户点击可编辑文本框后保留原 `ElementHandle`；后续输入不会用相同 selector 搜索另一个元素。工具支持普通单行输入框、`textarea` 与 `contenteditable`，拒绝密码、文件、只读和不可见元素。
-
-前端确认目标只保存当前 token；直到 `typing_start` 才通过桥接发送 `{token, text, speed, confirmed: true}`。`worker.py` 的 `TypingCommands` 在 Playwright 所在 asyncio 循环内消费动作，状态回调只持久化白名单摘要。`recovery/watchdog.py` 为每次工作进程启动创建新 `multiprocessing.Queue` 和 generation；重启、切站或退出会关闭旧队列，旧正文和命令不重新播放。不得把输入正文加入日志、异常全文、SQLite、配置或前端 `localStorage`。
-
-快照的 `typing` 字段包含 `phase`、`available`、`connected`、`target`、`sent`、`total`、`speed`、`message` 与可用动作标志。target 仅含 token、label、URL/iframe 来源、tag/type、字符数量与 multiline，不包含现有全文。允许动作如下：
-
-| 动作 | 参数 / 行为 |
+| 路径 | 职责与关键文件 |
 |---|---|
-| `typing_select` | 进入现场点选；只有学习操作停止后可用 |
-| `typing_cancel` | 取消选择并清除目标 |
-| `typing_start` | `token`、`text`、`speed`、`confirmed: true`；再次检查目标与正文 |
-| `typing_pause` | 暂停，保留同一目标和尚未输出的内存文字 |
-| `typing_resume` | 必须携带同一 `token`；向原目标继续 |
-| `typing_speed` | `speed`，范围 1～60 字符/秒，默认 20 |
-| `typing_stop` | 停止并释放正文、目标与临时页面监听器 |
+| `gui/` | `web_interface.py` 处理快照、动作、登录和切站。 `embedded_browser.py` 管理原生学习浏览器视口。 `assessment_panel.py` 管理答题工作台，`assessment_tools.py` 约束 Agent 的网页动作。 `typing_window.py` 管理独立打字窗口，`window_frame.py` 和 `desktop_backdrop.py` 处理 Windows 窗口及材质。 `interface.py`、`glass.py` 用于经典模式 |
+| `gui/web/`、`gui/assets/` | 工作台的 `index.html`、`app.js`、`app.css`、`workspace.css`，以及本地字体、图标和来源。 `web_assets.py` 内联这些资源，界面可离线加载。[桌面材质说明](../gui/web/DESIGN.md) |
+| `core/` | `workflow.py` 统筹选课、扫描和执行范围，`store.py` 负责 SQLite 状态，`config.py` 和 `sites.py` 解析配置与站点目录。还包含课程/任务类型、日志、DeepSeek 调用、用量和密钥，以及 `updater.py` 发布更新功能 |
+| `browser/` | `edge_manager.py` 启动独立 Edge 或连接内置 WebView2。 `site_adapter.py` 封装网站请求和任务入口。 `article_page.py` 识别图文正文与附件。 `manual_typing.py` 锁定原输入元素。 `agent_browser.py`、`assessment_*.py` 和 `open_work.py` 读取题页、核对写入和处理开放型作业 |
+| `task/`、`handler/` | 前者筛选、扫描并串行调度学习任务，另有答题待办扫描。后者按类型处理视频、原生倍速、图文与 PPT |
+| `recovery/` | `watchdog.py` 管理工作进程、心跳、退出与限频重启 |
+| `config/` | 默认配置 `config.yaml` 随源码与安装包分发。运行时生成的 `site.json` 独立保存站点选择 |
+| `tests/` | 单元测试、浏览器与界面回归、`mock_site.py` 本地 HTTP 测试站 |
+| `scripts/`、`installer/` | 许可证收集、Inno Setup 安装清单与中文语言资源。构建入口位于根目录的 `build.ps1` 和 `build-installer.ps1` |
+| `docs/`、`third_party_licenses/` | 使用及维护说明、虚构数据演示图、许可证。根目录的 `VERSION.txt`、`CHANGELOG.md` 和 `VALIDATION.md` 记录版本、变更及验收范围 |
 
-每次正文上限 50,000 字符，不裁掉首尾空格。引擎将 CRLF/CR 规范化为 LF；单行目标拒绝换行，控制字符与制表符不接受。输入使用浏览器逐字符键盘/文本事件；中文与换行通过 `insert_text` 发送输入事件，不走剪贴板，也不直接修改网页 `value` 或编辑器内部状态。换行不按 Enter，工具不自动提交表单。
+## 模块协作
 
-每个字符前后检查目标身份、可编辑性与焦点，并安装页面事件护栏，避免焦点在异步调用期间跳到另一个框。失焦暂停；导航、原元素替换或浏览器断开停止并清除目标。暂停和继续不得重复已接受的字符。选择及输出期间锁定学习开始与扫描；切站、关闭则先结束旧工作进程的输入，再建立新站点连接。
+- **桌面与学习浏览器。** 主窗口加载本地 HTML，只通过 `snapshot()` 和 `action(name, payload)` 与前端交互。默认模式由 `EmbeddedBrowser` 创建站点专用 WebView2。学习浏览器是独立原生视口，页面切换、窗口尺寸、弹层或答题侧栏变化时由工作台同步其位置与可见性。经典模式使用独立 Edge。
+- **状态与任务。** GUI 将用户操作意图写入 SQLite。 `Watchdog` 监控工作进程心跳，`worker.py` 用 `EdgeManager` 连上浏览器，创建 `SiteAdapter` 和 `Workflow`。工作进程核对当前账号与选课范围，按需扫描后串行执行。页面采样与服务器查询分开调度，暂停无需等待整轮慢请求。处理器最终通过适配器取得完成证据。
+- **切站、暂停与恢复。** 桥接动作通过锁检查账号、所选范围和正在进行的操作。快照在读取事务中收集状态，再按字段输出。切站或关闭由后台等待旧工作进程停止，释放旧浏览器后才打开新站。登录恢复按同一账号继续。等待暂停或关闭时，前端应保留真实的处理中状态。
+- **答题。** `AssessmentPanel` 和 `BrowserAgentTools` 通过本机 CDP 连接当前学习 WebView2。普通聊天按用户授权读取网页，明确启动后才开放写入工具。题页填答与复核依据任务和题目标识，逐题回执区分页内保存与交卷状态。普通题页写入后等待用户交卷，开放型作业通过 `open_work.py` 处理逐轮对话。
+- **指定框打字。** `TypingCommands` 在 Playwright 所在的 asyncio 循环消费命令。每个工作进程有独立的内存队列和代次标识。快照和 SQLite 只接收输入目标摘要、阶段和计数。引擎仅向已确认的原始元素输出，追踪焦点、导航和元素失效。失焦暂停，目标失效后释放锁定。暂停和停止等待在途字符请求结束；输出以字符和文本输入事件追加。保持原框不变时可继续下一段。
+- **更新。** `core/updater.py` 检查 GitHub 正式版、校验安装包并在用户选择后启动 Inno Setup。下载可在后台进行，安装须等学习与打字都停止。[更新维护约定](UPDATES.md)
 
-状态变化即时发布，连续进度更新节流，避免每个字符都写入 SQLite。输入节奏使用异步等待，空闲时不做全局键盘监测或持续截图。暂停/停止先改变控制状态，再等待当前已在途的字符输入请求完成，以避免遗留输入；普通页面控制快速，网页脚本阻塞时不能承诺立即返回。不要用取消 RPC 后无条件重试字符来换取表面的即时停止。
+## 运行数据
 
-修改此模块后，用本地真实 Edge 页面覆盖目标确认、多个输入框、iframe、焦点变化、DOM 替换、导航、暂停继续、停止、速度边界、换行和重启丢弃；验证未指定框没有收到输入，正文没有进入状态快照或持久文件。`--demo` 只模拟工具状态与计数，不会输入真实网页。本次没有对真实作业写入答案，具体测试结果见 [VALIDATION.md](../VALIDATION.md)。
+根目录以 `core.config.app_root()` 为准。源码模式用源码根，冻结模式用 exe 所在目录。主站使用这个根目录，其他站点在 `sites/<站点键>/` 中各有一套工作目录。站点键基于主机名，非默认端口按需加入键名。
 
-## 修改适配逻辑
+| 位置 | 内容 |
+|---|---|
+| `config/config.yaml`、`config/site.json` | 全局配置、当前站点与历史 |
+| `data/state.sqlite3` | 当前站点的账号标识、课程选择、任务、运行意图、尝试次数、完成证据和事件。基础 `data/` 还保存 `instance.lock`，同一根目录只能运行一个实例 |
+| `webview2_profile/`、`edge_profile/` | 当前站点内置 WebView2 和独立 Edge 的持久会话。主站独立 Edge 路径可用 `profile_dir` 配置 |
+| `logs/` | 当前站点轮转日志，工作进程默认写 `worker.jsonl` |
+| `data/assessment_api_key.dpapi` | 安装或源码根目录下的 DeepSeek API Key，由当前 Windows 用户的 DPAPI 加密，跨站点共用 |
+| 系统临时目录 | 演示数据库及更新包下载暂存。模拟打字正文仅在窗口和当次工作进程的内存中传递 |
 
-- 将站点差异集中到适配器；先核验实际网页和请求，再添加字段或选择器。
-- 未知状态不得推断为完成。完成判定需要服务器记录，不能用固定等待时间替代。
-- 视频使用网站原生速度菜单；XT 控件需要在目标选项内移动鼠标后再点击。设置后读取实际 `playbackRate` 验证。
-- Playwright 的 `is_visible` 本身不排除透明元素；验证框还需检查祖先透明度、屏幕位置和遮挡。
-- 对新接口补充本地模拟和回归用例；不要把真实账号、Cookie、课程记录或响应全文复制进测试夹具。
-- 遇到作业、考试或无法识别的任务，保留人工处理/需适配状态。
+提交源码和打包时，仅加入默认配置、审核过的演示图和源码资源。发布包需排除站点配置、浏览器会话、数据库、日志、密钥、实验目录与缓存。 `.gitignore` 无法移除已经进入版本历史的运行数据。
 
-接口说明见 [ADAPTER_NOTES.md](../ADAPTER_NOTES.md)，实站验证边界见 [VALIDATION.md](../VALIDATION.md)。
+## 测试与适配
 
-## 效率验证
+全量测试通过 `python -m pytest -q tests` 执行。需要能启动 Edge 和 GUI 的 Windows 会话。本地模拟站与演示模式只使用虚构的课程、账号和页面。可按改动选择回归入口。
 
-0.6.0 将页面状态采样与服务器查询分开调度，在服务器请求未返回时仍检查暂停命令；同一轮扫描复用课程详情，相同本地状态不重复写入数据库。PPT 仍按默认每页约 5 秒翻页，并在整份浏览后统一等待服务器确认。
+| 改动 | 回归入口与核对内容 |
+|---|---|
+| 课程、任务及登录 | `test_course_selection.py`、`test_task_selection.py`、`test_workflow.py`、`test_login_gate.py`。复查范围变更、部分扫描失败、暂停继续和换账号 |
+| 视频、图文、PPT | `test_video_speed.py`、`test_article.py`、`test_slides.py`、`test_task_entry_identity.py`。核对任务标识与服务器进度，保留未知和待确认状态。播放器速度读取原生菜单与实际 `playbackRate` |
+| 答题、打字 | `test_assessment.py`、`test_assessment_review_frontend.py`、`test_agent_execution.py`、`test_typing_end_to_end.py`。关注任务标识、逐题回读、同一原始输入框、焦点及页面切换 |
+| 前端和窗口 | `test_web_frontend.py`、`test_course_cards_frontend.py`、`test_course_reminders_frontend.py`、`test_task_overview_ring.py`、`test_window_frame.py`。Windows 桌面实测拖动、双击、八方向缩放、多屏最大化、安全退出和透明背景回退 |
+| 软件更新 | `test_updater.py`、`test_update_frontend.py`。安装版验收需另测下载校验、保留配置及覆盖安装 |
 
-本地基准使用真实 Microsoft Edge 与 MockSite，把模拟 GET 请求延迟设为 0.35 秒。与 0.5.0 同一组操作相比，暂停响应为 0.813 → 0.109 秒，同一轮详情请求 2 → 1 次，100 次相同状态操作的数据库提交 100 → 0 次。该结果验证减少阻塞和重复工作，不证明真实站点回写会更快；不得据此缩短为“到时即完成”。完整测试与冻结程序验收范围见 [VALIDATION.md](../VALIDATION.md)。
+历史性能数据单列在验证记录中。添加新站点字段或选择器前，先核对对应页面和请求，并为未知进度和结构变体补齐回归用例。测试夹具使用脱敏结构或虚构数据。[接口适配说明](../ADAPTER_NOTES.md) · [验证范围](../VALIDATION.md)
 
-## 打包 exe
+## Windows 构建与发布
 
-在项目根目录执行：
+创建上述 `.venv` 后，在源码根目录执行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1
+powershell -ExecutionPolicy Bypass -File .\build-installer.ps1
 ```
 
-脚本会安装开发依赖、运行测试，再用 PyInstaller 构建。任何一步失败都会停止。输出为 `dist/RainClassroomBot/`，入口为 `RainClassroomBot.exe`。
+1. `build.ps1` 安装开发依赖、运行全量测试，再用 PyInstaller 生成 `dist/RainClassroomBot/`。测试或构建失败会停止。便携版包含 `RainClassroomBot.exe`、`_internal/`、默认配置、帮助文档和许可证，分发时须保留整个目录。
+2. PyInstaller 收集 Playwright、pywebview、pythonnet、clr_loader 和 clr，随程序打包 `gui/web`、`gui/assets` 并写入 exe 图标。检查 `_internal/gui/web/` 内的 `app.css` 和 `workspace.css`。系统需要可用的 Edge 与 WebView2 Runtime。
+3. `build-installer.ps1` 需要 Inno Setup 6.7 或更新版。可用 `-Compiler` 指定 `ISCC.exe`。安装包版本由构建目录中的 `VERSION.txt` 决定，默认输出到 `dist/installer/`，同时生成安装包 `.sha256` 和 `SHA256SUMS-X.Y.Z.txt`。安装文件使用允许清单，升级须保留稳定 `AppId` 与用户数据。
+4. 发布前核对版本、更新记录、测试结果和依赖许可，用最终冻结程序检查登录入口，再以独立目录验证安装、启动与卸载。源码归档检查运行数据排除项，安装包与源码包重新计算 SHA-256，校验 GitHub Release 的附件名和上传后的哈希。
 
-WebView 桌面除了 Playwright，还需收集 `webview`、`pythonnet`、`clr_loader` 与 `clr`。使用 `--add-data 'gui/web;gui/web'` 打包本地界面，使用 `--add-data 'gui/assets;gui/assets'` 打包图标与来源说明，并用 `--icon gui/assets/yuketang.ico` 写入 exe 图标。相应选项已经包含在 `build.ps1` 中；请直接使用脚本，避免遗漏 CSS/JavaScript、图标或 Windows 渲染器组件。用户端仍需安装 Microsoft 官方 WebView2 Runtime，发行 zip 不内嵌完整运行时。
-
-需要排查 PyInstaller 参数时，脚本中的构建命令为：
-
-```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onedir --name RainClassroomBot --collect-all playwright --collect-all webview --collect-all pythonnet --collect-all clr_loader --hidden-import clr --icon gui/assets/yuketang.ico --add-data 'gui/web;gui/web' --add-data 'gui/assets;gui/assets' main.py
-```
-
-脚本只复制默认 `config/config.yaml`，不复制本机的 `config/site.json`。它也会附带 README、验证记录、开发文档和第三方许可证。必须分发整个目录，不能只分发 exe。
-
-```powershell
-Compress-Archive -Path .\dist\RainClassroomBot -DestinationPath .\RainClassroomBot-Windows-x64.zip -Force
-Get-FileHash .\RainClassroomBot-Windows-x64.zip -Algorithm SHA256
-```
-
-主要依赖在 requirements 中固定版本；传递依赖和本机 Python/Edge 仍可能随环境变化，应重新运行测试并验证最终 exe。当前版本的实际验证范围记录于 [VALIDATION.md](../VALIDATION.md)。
-
-## 发布前检查
-
-1. 更新版本、README、CHANGELOG 和验证边界。
-2. 在本地模拟站验证最终 exe，不依赖真实账号完成发布测试。
-3. 检查源代码及压缩包：排除 `.venv`、`edge_profile`、`sites`、`data`、`logs`、备份、令牌及个人配置。
-4. 确认第三方许可证与当前打包环境匹配，重新计算压缩包 SHA-256。
-5. 源码提交仓库；Windows 包、源码包和 SHA256SUMS 上传 Release。
-
-`.gitignore` 仅用于防止误提交，不是脱敏工具。已经加入 Git 跟踪的文件不会因为新增忽略规则自动消失。
+[安装器说明](INSTALLER.md) · [软件内更新所需附件](UPDATES.md) · [第三方组件说明](../THIRD_PARTY_NOTICES.md)

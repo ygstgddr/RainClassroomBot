@@ -6,10 +6,12 @@ from gui.web_assets import load_document
 
 
 @pytest.mark.parametrize('viewport', [(1264, 811), (900, 660)])
-def test_explicit_login_gate_and_verified_transition(viewport):
+@pytest.mark.parametrize('desktop_glass', [False, True], ids=['light', 'desktop-glass'])
+def test_explicit_login_gate_and_verified_transition(viewport, desktop_glass):
     async def scenario():
         calls = []
         snapshot = {'version': '0.8.6', 'site': {'label': '长江雨课堂', 'url': 'https://changjiang.yuketang.cn/web'},
+            'window': {'native_controls': True, 'desktop_glass': desktop_glass},
             # Deliberately stale account/course information must never open the workspace.
             'account': {'name': '旧账号', 'logged_in': True},
             'courses': [{'id': 'old-course', 'name': '缓存课程', 'selected': True}],
@@ -37,9 +39,14 @@ def test_explicit_login_gate_and_verified_transition(viewport):
                 assert await page.locator('#login-screen').is_visible()
                 assert await page.locator('.app-shell').is_hidden()
                 assert not await page.evaluate('document.documentElement.scrollWidth>innerWidth')
+                assert not await page.locator('#login-screen').evaluate('(el) => el.scrollHeight > el.clientHeight')
+                assert await page.locator('#login-version').inner_text() == 'v0.8.6'
                 bounds = await page.locator('#login-button').bounding_box()
                 assert bounds['y'] >= 44 and bounds['y'] + bounds['height'] <= viewport[1]
-                await page.locator('#login-screen [data-action="settings"]').first.click()
+                switch_site = page.locator('#login-screen [data-action="settings"]')
+                assert await switch_site.count() == 1
+                assert await switch_site.get_attribute('aria-haspopup') == 'dialog'
+                await switch_site.click()
                 assert await page.locator('#settings-overlay').is_visible()
                 assert await page.locator('#settings-overlay [data-action="open_browser"]').is_hidden()
                 await page.locator('#site-url').fill('https://www.yuketang.cn/v2/web')
@@ -56,8 +63,16 @@ def test_explicit_login_gate_and_verified_transition(viewport):
                 await page.wait_for_function("!window.RainUI.getState().pending")
                 assert await page.locator('#login-button').inner_text() == '返回登录窗口'
                 assert await page.locator('.app-shell').is_hidden()
+                snapshot['browser'] = {'enabled': True, 'login_surface': True, 'phase': 'ready'}
+                await page.evaluate('(s)=>window.RainUI.applySnapshot(s)', snapshot)
+                assert await page.locator('#login-screen').is_hidden()
+                assert await page.locator('#login-browser-host #browser-panel').is_visible()
+                assert await page.locator('#browser-typing-tools').is_hidden()
+                snapshot['browser']['login_surface'] = False
                 snapshot['state'].update(login_status='error', login_message='连接失败，请重试')
                 await page.evaluate('(s)=>window.RainUI.applySnapshot(s)', snapshot)
+                assert await page.locator('#login-browser-host').is_hidden()
+                assert await page.locator('#login-screen').is_visible()
                 assert await page.locator('#login-button').inner_text() == '重新登录'
                 assert await page.locator('#login-status').inner_text() == '连接失败，请重试'
                 snapshot['state'].update(login_gate=False, login_status='idle', phase='idle')

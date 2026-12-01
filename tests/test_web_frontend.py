@@ -1,7 +1,7 @@
 """Real Edge rendering and bridge interactions using fictional data only."""
 import asyncio
 import pytest
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, expect
 from core.store import Store
 from gui.web_assets import load_document
 from gui.web_interface import WebInterface
@@ -82,15 +82,22 @@ def test_web_selection_primary_pause_and_search(tmp_path):
             browser = await engine.chromium.launch(channel='msedge', headless=True)
             try:
                 page, bridge = await open_ui(browser, store)
-                bulk = page.locator('.bulk-select')
-                await bulk.locator('summary').press('Enter')
-                await bulk.locator('[data-action=select_clear]').click()
+                bulk = page.locator('#course-bulk')
+                bulk_menu = page.locator('#course-bulk-menu')
+                await bulk.press('Enter')
+                await bulk_menu.locator('[data-action=select_clear]').click()
                 await page.wait_for_function('window.RainUI.getState().snapshot.counts.selected===0')
-                assert not await bulk.evaluate('el => el.open')
-                await bulk.locator('summary').press('Enter')
-                await bulk.locator('[data-action=select_all]').click()
+                assert await bulk_menu.is_hidden()
+                assert await bulk.evaluate('el => document.activeElement === el')
+                await bulk.press('ArrowDown')
+                await bulk_menu.locator('[data-action=select_all]:enabled').wait_for()
+                await page.keyboard.press('Home')
+                await page.keyboard.press('ArrowDown')
+                await page.keyboard.press('Enter')
                 await page.wait_for_function('window.RainUI.getState().snapshot.counts.selected===2')
-                await page.locator('.course-card').first.click()
+                card = page.locator('.course-card').first
+                await expect(card.get_by_role('checkbox')).to_be_enabled()
+                await card.click()
                 await page.wait_for_function('window.RainUI.getState().snapshot.counts.selected===1')
                 assert len(store.selected_courses()) == 1
                 await page.locator('#primary-button').click()

@@ -46,7 +46,8 @@ def demo_data(store):
         ('2', '计算机基础', '4', '章节练习', 'manual', 'manual', None)]:
         task = dict(key=f'demo:{cid}:{lid}', classroom_id=cid, leaf_id=lid, course=course, title=title,
                     kind=kind, leaf_type={'video': 0, 'article': 3, 'slides': 7, 'manual': 6}[kind], state=state,
-                    progress=progress, deadline=None, duration=1800 if kind == 'video' else None,
+                    progress=progress, deadline={'1': now + 3 * 86400, '4': now + 86400}.get(lid),
+                    completion_known=True, duration=1800 if kind == 'video' else None,
                     note='仅供界面演示', evidence='demo' if state == 'completed' else '')
         # 每个 demo 课程一次性合并，避免覆盖同课程的其他任务。
         existing = [dict(t) for t in store.rows('demo') if t['classroom_id'] == cid]

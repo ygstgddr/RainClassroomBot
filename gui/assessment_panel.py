@@ -1,6 +1,8 @@
 """Consent, chat, and task state for the learning browser's Agent console."""
 from collections import Counter
 import asyncio
+import hashlib
+import re
 import threading
 import uuid
 from urllib.parse import urlsplit
@@ -16,6 +18,50 @@ from core.assessment_usage import collect_usage
 
 MODELS = ('deepseek-flash', 'deepseek-v4-pro')
 EFFORTS = ('none', 'low', 'high', 'max')
+UNVERIFIED_SAVE = {'state': 'unverified', 'message': '未确认网站已保存。'}
+
+
+def _review_item(question, tools, final, states, *, verified=None, retry_error=''):
+    qid = question['id']
+    state = states.get(qid, {})
+    occupied = state.get('occupied', False)
+    error = final.get('errors', {}).get(qid, '')
+    note = final.get('review_notes', {}).get(qid, '')
+    if qid in tools.written and (verified is None or qid in verified):
+        status, message = 'filled', '生成回执时，题页控件确认了本次写入。'
+    elif occupied or error == '已保留页面上的现有答案。':
+        status, message = 'manual', '已保留题页现有答案。'
+    elif question['issues']:
+        status, message = 'manual', '、'.join(question['issues'])
+    elif note:
+        status, message = 'withheld', note
+    elif error or retry_error or qid in tools.attempted:
+        status, message = 'failed', error or retry_error or final.get('error') or '复核或写入未完成。'
+    else:
+        status, message = 'missing', '本次未填写这道题。'
+    item = {'id': qid, 'label': f'第 {qid} 题', 'stem': question.get('stem', '')[:180],
+            'status': status, 'message': message, 'can_locate': True,
+            'can_retry': status in ('withheld', 'failed', 'missing')}
+    if verified is not None and qid in verified:
+        answer = tools.accepted[qid]
+        labels = {option['id']: option['text'] for option in question['options']}
+        if labels:
+            choices = answer if isinstance(answer, list) else [answer]
+            answer = ' / '.join(labels[choice] for choice in choices if choice in labels)
+        if isinstance(answer, str) and answer:
+            item['answer_preview'] = answer[:1000] + ('…' if len(answer) > 1000 else '')
+    return item
+
+
+def _manual_submission(items, warnings):
+    if items and all(item['status'] in ('filled', 'saved') for item in items) and not warnings:
+        return {'state': 'awaiting_review', 'message': '请逐题检查答案，然后在网页上手动提交。'}
+    return {'state': 'blocked', 'message': '仍有题目需要检查或补写，请在网页上处理。'}
+
+
+def _verified_writes(browser, tools):
+    answers = {qid: tools.accepted[qid] for qid in tools.written}
+    return browser.verify_assessment_answers(tools.capture, answers) if answers else set()
 
 
 class AssessmentPanel:
@@ -35,6 +81,9 @@ class AssessmentPanel:
         self.usage = {}
         self.steps = []
         self.fill_receipt = {}
+        self.review_receipt = {}
+        self.review_target = None
+        self.review_active_question = None
         self.entry_id = None
         self.entry_options = None
         self.agent_uses_browser = False
@@ -42,7 +91,7 @@ class AssessmentPanel:
 
     @property
     def owns_browser(self):
-        return self.operation == 'agent' and self.agent_uses_browser
+        return self.operation in ('locate', 'retry') or self.operation == 'agent' and self.agent_uses_browser
 
     def reset(self, *, clear_chat=False):
         self.scope = object()
@@ -58,6 +107,8 @@ class AssessmentPanel:
             self.history = []
             self.usage = {}
             self.fill_receipt = {}
+            self.review_receipt = {}
+            self.review_target = None
 
     def _start(self, operation, work, on_success):
         scope = self.scope
@@ -84,6 +135,8 @@ class AssessmentPanel:
                 error = '操作暂未完成，请检查连接后重试。'
             with self.owner._lock:
                 self.operation = None
+                if operation in ('locate', 'retry'):
+                    self.review_active_question = None
                 if self.scope is scope and not self.owner.closing:
                     if error:
                         self.message = error
@@ -119,7 +172,8 @@ class AssessmentPanel:
             if self.key and self.entry_options and browser.document_digest() == current_entry['document']:
                 self._agent('检查并填写当前已授权的作业或测验题页。先读取题目，必要时观察并建立题目分组。'
                             '把共享阅读材料和题干结合起来，复核并填写；填写结束后停在题页，由用户检查和提交。',
-                            self.entry_options, fill=True, read=True)
+                            self.entry_options, fill=True, read=True,
+                            task_entry=current_entry if current_entry.get('account') == account else None)
             else:
                 self.message = '打开后网页发生变化，请核对页面，再点「填写当前题页」。'
 
@@ -137,6 +191,7 @@ class AssessmentPanel:
             'captured': len(questions), 'readable': len(questions) - len(issues), 'issues': issues,
             'warnings': warnings, 'answers': self.answers,
             'history': self.history, 'steps': self.steps, 'fill_receipt': self.fill_receipt,
+            'review_receipt': self._review_snapshot(),
             'entry': {'phase': current_entry.get('phase'), 'message': current_entry.get('message', '')},
         }
 
@@ -152,7 +207,136 @@ class AssessmentPanel:
             raise ValueError('请选择有效模型和推理强度。联网搜索需要 Pro。')
         return {'model': model, 'effort': effort, 'web_search': online}
 
-    def _agent(self, text, options, *, fill=False, read=False):
+    def _review_snapshot(self):
+        if not self.review_receipt:
+            return {}
+        receipt = dict(self.review_receipt)
+        target = self.review_target
+        browser = self.owner.embedded_browser
+        if not target or target[0] is not browser or target[1] != browser.navigation_revision:
+            receipt.update(stale=True, items=[{**item, 'can_locate': False, 'can_retry': False}
+                                             for item in receipt['items']])
+            receipt['page_save'] = UNVERIFIED_SAVE
+            receipt['submission'] = {'state': 'unavailable', 'message': '需要重新读取当前题页才能继续检查。'}
+        if self.review_active_question:
+            receipt['active_question_id'] = self.review_active_question
+        return receipt
+
+    def _publish_review(self, browser, browser_tools, final, embedded, revision, cancelled, task_entry=None):
+        target, states, verified = None, {}, None
+        if browser_tools.capture and not browser_tools.stopped():
+            try:
+                page = browser.remember_assessment_page(browser_tools.capture)
+                states = browser.assessment_question_states(browser_tools.capture)
+                verified = _verified_writes(browser, browser_tools)
+                target = (embedded, revision, page)
+            except (AttributeError, ValueError):
+                # Preserve results when the current document can no longer
+                # prove its identity. These rows cannot be acted on.
+                pass
+        items = [_review_item(q, browser_tools, final, states, verified=verified) for q in browser_tools.questions]
+        warnings = browser_tools.capture[1] if browser_tools.capture else []
+        receipt = {'receipt_id': uuid.uuid4().hex, 'items': items, 'warnings': warnings,
+                   'page_save': browser_tools.page_save or UNVERIFIED_SAVE,
+                   'submission': _manual_submission(items, warnings)}
+        task_id = (task_entry or {}).get('task_id')
+        if target and isinstance(task_id, str) and re.fullmatch(r'[0-9]+:[0-9]+', task_id):
+            url = target[2].signature[0]
+            if hashlib.sha256(url.encode('utf-8')).hexdigest() == task_entry.get('document'):
+                receipt['task_id'] = task_id
+        with self.owner._lock:
+            if not cancelled():
+                self.review_target = target
+                self.review_receipt = receipt
+
+    def _review_action(self, name, payload, browser):
+        retry = name == 'assessment_retry_question'
+        keys = {'id', 'receipt_id'}
+        if retry:
+            keys.update(('model', 'effort', 'web_search'))
+        if (set(payload) != keys or not isinstance(payload['id'], str)
+                or not isinstance(payload['receipt_id'], str)):
+            raise ValueError('逐题操作参数无效。')
+        receipt = self._review_snapshot()
+        if receipt.get('receipt_id') != payload['receipt_id'] or receipt.get('stale'):
+            raise ValueError('题页回执已过期，请重新读取当前题页。')
+        qid = payload['id']
+        row = next((item for item in receipt['items'] if item['id'] == qid), {})
+        if not row.get('can_retry' if retry else 'can_locate'):
+            raise ValueError('此题当前无法执行该操作。')
+        key, options = self.key, self._options(payload) if retry else None
+        if retry and not key:
+            raise ValueError('请先保存 DeepSeek API Key。')
+        if not browser.interactive or browser.rect is None or browser.snapshot()['phase'] != 'ready':
+            raise ValueError('请先打开并等待可操作的原题页加载。')
+        _, revision, target = self.review_target
+        owner, scope = self.owner, self.scope
+        self.review_active_question = qid
+
+        def cancelled():
+            return scope is not self.scope or owner.closing
+
+        def switched():
+            return owner.embedded_browser is not browser or browser.navigation_revision != revision
+
+        def work():
+            if switched():
+                raise ValueError('回执对应的原题页已切换，请重新读取。')
+            with browser.agent_session(lambda: cancelled() or switched()) as page:
+                try:
+                    capture = page.restore_assessment_page(target)
+                    if not retry:
+                        page.locate_assessment_question(capture, qid)
+                        return None
+                    return self._retry_question(page, capture, qid, key, options, lambda: cancelled() or switched())
+                except ValueError:
+                    with owner._lock:
+                        if not cancelled():
+                            self.review_target = None
+                    raise
+
+        def done(result):
+            if switched():
+                self.review_target = None
+                self.message = '操作期间题页已改变，请重新读取。'
+                return
+            if result is None:
+                self.message = f'已定位第 {qid} 题。'
+                return
+            item, page_save = result
+            items = [item if old['id'] == qid else old for old in self.review_receipt['items']]
+            self.review_receipt = {**self.review_receipt, 'items': items,
+                'page_save': page_save or UNVERIFIED_SAVE,
+                'submission': _manual_submission(items, self.review_receipt['warnings'])}
+            self.message = f"第 {qid} 题：{item['message']}"
+
+        self._start('retry' if retry else 'locate', work, done)
+        return {'ok': True}
+
+    def _retry_question(self, page, capture, qid, key, options, cancelled):
+        tools = BrowserAgentTools(page, key, fill=True, question_id=qid, cancelled=cancelled, on_event=lambda _: None)
+        tools.capture = capture
+        question, = tools.questions
+        states = page.assessment_question_states(capture)
+        if states[qid]['occupied']:
+            return _review_item(question, tools, {}, states), None
+        if not states[qid]['can_write']:
+            return _review_item(question, tools, {}, states, retry_error='答题控件当前不可编辑。'), None
+        messages = [{'role': 'system', 'content': AGENT_PROMPT},
+                    {'role': 'user', 'content': f'本次只重试第 {qid} 题。读取这道题后独立求解，调用复核填写工具。'}]
+        error = '本次未完成复核与写入。'
+        try:
+            run_agent(key, messages, **options, tools=tools.specs(), execute=tools.execute,
+                      cancelled=tools.stopped, completion_hint=tools.completion_hint)
+        except AssessmentModelError as exc:
+            error = str(exc)
+        if tools.stopped():
+            raise ValueError('重试期间题页已改变或操作已停止。')
+        states = page.assessment_question_states(capture)
+        verified = _verified_writes(page, tools)
+        return _review_item(question, tools, tools.finish(), states, verified=verified, retry_error=error), tools.page_save
+
+    def _agent(self, text, options, *, fill=False, read=False, task_entry=None):
         if not self.key:
             raise ValueError('请先保存 DeepSeek API Key。')
         owner, scope, key = self.owner, self.scope, self.key
@@ -160,6 +344,9 @@ class AssessmentPanel:
         self.active_model = None
         self.steps = []
         self.fill_receipt = {}
+        if fill:
+            self.review_receipt = {}
+            self.review_target = None
         self.history = [*self.history[-18:], {'role': 'user', 'text': text}]
         messages = [{'role': 'system', 'content': AGENT_PROMPT}]
         if fill:
@@ -199,10 +386,16 @@ class AssessmentPanel:
                 return {'text': '这份任务要求提交文件，已留给你手动完成。'}
             browser_tools = BrowserAgentTools(browser, key, fill=fill, cancelled=cancelled,
                                               on_event=event, on_receipt=receipt)
-            result = run_agent(key, messages, **options, tools=browser_tools.specs(), execute=browser_tools.execute,
-                               cancelled=browser_tools.stopped, completion_hint=browser_tools.completion_hint)
+            embedded = owner.embedded_browser
+            revision = getattr(embedded, 'navigation_revision', None)
+            try:
+                result = run_agent(key, messages, **options, tools=browser_tools.specs(), execute=browser_tools.execute,
+                                   cancelled=browser_tools.stopped, completion_hint=browser_tools.completion_hint)
+            finally:
+                if fill and not cancelled():
+                    final = browser_tools.finish()
+                    self._publish_review(browser, browser_tools, final, embedded, revision, cancelled, task_entry)
             if fill and not browser_tools.stopped():
-                final = browser_tools.finish()
                 receipt(final)
                 status = final.get('submission', {}).get('message') or final.get('error') or '请检查题页后手动提交。'
                 # Execution status is produced by the controller, not model claims.
@@ -278,6 +471,8 @@ class AssessmentPanel:
             return {'ok': True}
         if owner._busy() or not owner.watchdog or not owner._alive():
             raise ValueError('请先连接内置浏览器并等待当前任务结束。')
+        if name in ('assessment_locate_question', 'assessment_retry_question'):
+            return self._review_action(name, payload, owner.embedded_browser)
         if name == 'assessment_run_current':
             if set(payload) != {'model', 'effort', 'web_search'}:
                 raise ValueError('填写参数无效。')

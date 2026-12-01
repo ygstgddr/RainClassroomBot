@@ -73,7 +73,12 @@ async def _execute(task, adapter, browser, store, config, check_window):
     entry_task = dict(task, _slides_path=info['path']) if info else task
     check_window()
     page = await browser.open_task(entry_task)
-    handler = SlidesHandler(page, config, adapter, info) if info else VideoHandler(page, config) if task['kind'] == 'video' else ArticleHandler(page, config)
+    if info:
+        handler = SlidesHandler(page, config, adapter, info)
+    elif task['kind'] == 'video':
+        handler = VideoHandler(page, config)
+    else:
+        handler = ArticleHandler(page, config, task)
     started = time.monotonic()
     confirm_started = None
     # 开始前已经 fresh 查询一次，避免打开页面后立即重复请求整课进度。
@@ -104,7 +109,7 @@ async def _execute(task, adapter, browser, store, config, check_window):
                 if done and fresh_final_check:
                     return evidence
             if (status_query is None and now >= next_check
-                    and (task['kind'] != 'slides' or confirm_started is not None)):
+                    and (task['kind'] == 'video' or confirm_started is not None)):
                 query_started = time.monotonic()
                 status_query = asyncio.create_task(adapter.status(task))
             media = await asyncio.wait_for(handler.tick(), config['navigation_timeout_seconds'])

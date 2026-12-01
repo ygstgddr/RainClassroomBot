@@ -14,7 +14,8 @@ import sys
 import threading
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
+from heapq import nsmallest
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -32,6 +33,7 @@ STATES = {'pending': '待处理', 'running': '进行中', 'completed': '服务�
 ACTIVE = frozenset(('run', 'scan', 'catalog', 'login', 'assessment_scan', 'assessment_open'))
 TYPING_ACTIVE = frozenset(('selecting', 'ready', 'running', 'paused'))
 TYPING_PHASES = TYPING_ACTIVE | frozenset(('idle', 'completed', 'stopped', 'error'))
+OPEN_UNFINISHED = frozenset(('pending', 'running', 'manual', 'failed'))
 
 
 def _text(value, limit=700):
@@ -55,6 +57,70 @@ def _number(value, default=None):
 def _site_label(url):
     host = urlsplit(url).hostname or '雨课堂'
     return {'www.yuketang.cn': '雨课堂', 'changjiang.yuketang.cn': '长江雨课堂'}.get(host, host)
+
+
+def _course_assessments(report, account, course_ids):
+    result = defaultdict(dict)
+    if report.get('account') == account and report.get('phase') == 'done':
+        for task in report.get('tasks', []):
+            cid, separator, leaf_id = str(task.get('id', '')).partition(':')
+            if cid in course_ids and separator and leaf_id.isascii() and leaf_id.isdecimal():
+                result[cid][leaf_id] = task
+    return result
+
+
+def _course_recent_tasks(rows, assessments, scan_time, assessment_started, legacy_scan, scanning, now):
+    uncertain = scan_time < 0
+    fully_scanned = scan_time > 0 or (scan_time == 0 and (legacy_scan or bool(rows)))
+    use_new_assessment = assessment_started > abs(scan_time)
+    candidates = []
+    for leaf_id in rows.keys() | assessments.keys():
+        row, assessment = rows.get(leaf_id), assessments.get(leaf_id)
+        if row is None and fully_scanned and not use_new_assessment:
+            continue
+        if any(item and item.get('state') == 'completed' for item in (row, assessment)):
+            continue
+        use_assessment = assessment and (row is None or use_new_assessment)
+        source = assessment if use_assessment else row
+        if source.get('state') == 'locked' or window_reason(None, source, now):
+            continue
+
+        state = source.get('state')
+        known_unfinished = state in OPEN_UNFINISHED
+        if not use_assessment and state == 'manual':
+            # Old rows did not record whether manual work had known completion.
+            known = row['completion_known']
+            known_unfinished = bool(known) if known is not None else row['progress'] is not None
+            if known is None and assessment and assessment.get('state') == 'manual':
+                known_unfinished = not window_reason(None, assessment, now)
+        if not known_unfinished:
+            uncertain = True
+            continue
+
+        # Assessment deadline includes the course end for eligibility; display only a task deadline.
+        if use_assessment:
+            deadline = timestamp(assessment.get('task_deadline'))
+            if deadline is None and not assessment.get('no_deadline') and row:
+                deadline = timestamp(row['deadline'])
+        else:
+            deadline = timestamp(row['deadline'])
+            if deadline is None and assessment:
+                deadline = timestamp(assessment.get('task_deadline'))
+        if deadline is not None and deadline <= now:
+            continue
+        title = _text(source.get('title'), 240).strip()
+        if title:
+            # The platform scan does not record publication order. Break ties by title and leaf ID.
+            candidates.append((deadline or math.inf, title, leaf_id))
+    recent = [{'title': title, 'deadline': None if math.isinf(deadline) else deadline}
+              for deadline, title, _ in nsmallest(5, candidates)]
+    if recent:
+        return recent, 'available'
+    if scanning:
+        return recent, 'scanning'
+    if uncertain:
+        return recent, 'unknown'
+    return recent, 'empty' if fully_scanned else 'unscanned'
 
 
 class WebInterface:
@@ -211,11 +277,20 @@ class WebInterface:
                 now = time.time()
                 outside = {str(c['classroom_id']) for c in courses if window_reason(c, now=now)}
                 courses = [c for c in courses if str(c['classroom_id']) not in outside]
+                course_ids = {str(c['classroom_id']) for c in courses}
                 selected -= outside
-                rows = [dict(row) for row in db.execute('SELECT * FROM tasks WHERE account=? AND active=1 '
+                rows, course_rows = [], defaultdict(dict)
+                for record in db.execute('SELECT * FROM tasks WHERE account=? AND active=1 '
                         'ORDER BY CASE WHEN deadline>0 THEN deadline ELSE 99999999999 END, '
-                        'CASE kind WHEN "article" THEN 0 WHEN "video" THEN 1 ELSE 2 END, course, leaf_id', (account_id,))
-                        if str(row['classroom_id']) in selected and not window_reason(None, dict(row), now)]
+                        'CASE kind WHEN "article" THEN 0 WHEN "video" THEN 1 ELSE 2 END, course, leaf_id', (account_id,)):
+                    cid = str(record['classroom_id'])
+                    if cid not in course_ids and cid not in selected:
+                        continue
+                    row = dict(record)
+                    if cid in course_ids:
+                        course_rows[cid][str(row['leaf_id'])] = row
+                    if cid in selected and not window_reason(None, row, now):
+                        rows.append(row)
                 events = [dict(row) for row in db.execute('SELECT * FROM events ORDER BY id DESC LIMIT 80')]
             desired = meta.get('desired', 'idle')
             if self._deferred_login:
@@ -286,15 +361,33 @@ class WebInterface:
             total, complete = max(0, total), max(0, complete)
             public_courses = []
             task_counts = Counter(t['classroom_id'] for t in rows)
+            report = meta.get('assessment_inventory') or {}
+            course_assessments = _course_assessments(report, account_id, course_ids)
+            assessment_started = timestamp(report.get('started')) or 0
+            course_scans = meta.get('course_task_scans:' + account_id) or {}
+            scan_started = timestamp(scan.get('started')) or 0
+            task_scan_active = scanning and scan.get('mode') == 'tasks' and desired in ('scan', 'run')
+            legacy_scanned = set(map(str, meta.get('scanned_courses') or [])) if (
+                meta.get('scanned_account') == account_id and scan_status == 'completed'
+                and scan.get('mode') == 'tasks' and not error_rows) else set()
+            can_show_recent = account_id and desired != 'login' and not (self._login_gate or self.switching or self.closing)
             for course in sorted(courses, key=lambda c: (timestamp(c.get('start')) or 0, str(c['classroom_id'])), reverse=True):
                 cid = str(course['classroom_id'])
-                state = course_state(course)
+                state = course_state(course, now)
+                course_scan = course_scans.get(cid, 0)
+                scanning_course = (task_scan_active and cid in selected
+                                   and (scan_status == 'queued' or abs(course_scan) < scan_started))
+                recent, recent_status = _course_recent_tasks(
+                    course_rows.get(cid, {}), course_assessments.get(cid, {}), course_scan,
+                    assessment_started, cid in legacy_scanned, scanning_course, now) if can_show_recent else ([], 'unscanned')
                 public_courses.append({'id': cid, 'name': _text(course.get('name'), 160),
                     'class_name': _text(course.get('class_name') or course.get('term'), 180),
                     'start_date': date_text(course.get('start')), 'end_date': date_text(course.get('end')),
                     'status': state, 'current': state == '进行中', 'selected': cid in selected,
-                    'task_count': task_counts[cid], 'message': _text(course.get('date_error'), 250)})
-            public_tasks = [{'id': t['key'], 'course_id': t['classroom_id'], 'course_name': _text(t['course'], 160),
+                    'task_count': task_counts[cid], 'message': _text(course.get('date_error'), 250),
+                    'recent_tasks': recent, 'recent_tasks_status': recent_status})
+            public_tasks = [{'id': t['key'], 'course_id': t['classroom_id'], 'leaf_id': t['leaf_id'],
+                'course_name': _text(t['course'], 160), 'deadline': timestamp(t['deadline']),
                 'title': _text(t['title'], 240), 'type': t['kind'], 'type_label': type_label(t),
                 'status': t['state'], 'status_label': STATES.get(t['state'], t['state']),
                 'progress': _number(t['progress']), 'duration': _number(t['duration']),
@@ -332,7 +425,7 @@ class WebInterface:
             return {'version': self.version, 'demo': self.demo,
                 'development': not getattr(sys, 'frozen', False) and not self.demo,
                 'browser': self._browser_view(desired, worker_busy, typing, meta.get('browser_media', {})),
-                'assessment': self.assessment.snapshot(meta.get('assessment_inventory') or {}, account_id, desired,
+                'assessment': self.assessment.snapshot(report, account_id, desired,
                     bool(self.embedded_browser and self.watchdog and self._alive() and not self._login_gate and not self.switching and not self.closing),
                     meta.get('assessment_entry'), outside),
                 'update': dict(self.updater.snapshot(), can_install=not busy and not self.demo),

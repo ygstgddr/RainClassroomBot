@@ -265,7 +265,7 @@ class SiteAdapter:
                 state, note = 'needs_adapter', '服务器未提供该任务的可识别进度，不能自动判定'
             tasks.append(dict(key=f'{self.account_id}:{cid}:{lid}', classroom_id=cid,
                               leaf_id=lid, course=course['name'], title=str(leaf.get('name') or lid),
-                              leaf_type=typ, kind=kind, state=state, progress=progress,
+                              leaf_type=typ, kind=kind, state=state, progress=progress, completion_known=done is not None,
                               **window, duration=None, note=note,
                               evidence=self.evidence(cid, lid, schedules[lid]) if done else ''))
             if assessments_only:

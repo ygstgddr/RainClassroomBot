@@ -1,13 +1,19 @@
 """Offline execution proof: no credentials, provider calls or real assignments."""
 import asyncio
+from contextlib import contextmanager
 import json
+from threading import RLock
+from types import SimpleNamespace
 
 from playwright.async_api import async_playwright
+from playwright.sync_api import sync_playwright
+import pytest
 
+from browser.agent_browser import AgentBrowser
 from browser.assessment_page import question_script, fill_script, verify_fill_script
 from core import assessment_agent
 from gui.assessment_tools import BrowserAgentTools
-from gui import assessment_tools
+from gui import assessment_panel, assessment_tools
 
 
 def test_model_must_try_tools_before_finishing_an_execution(monkeypatch):
@@ -143,3 +149,218 @@ def test_user_can_edit_after_fill_and_no_submission_in_edge():
             finally:
                 await browser.close()
     asyncio.run(scenario())
+
+
+def test_review_receipt_locates_and_retries_only_its_original_question(monkeypatch):
+    source = 'https://study.test/fixture'
+    options = dict(model='deepseek-v4-pro', effort='high', web_search=False)
+    with sync_playwright() as engine, engine.chromium.launch(channel='msedge', headless=True) as edge:
+        page = edge.new_page(viewport={'width': 800, 'height': 600})
+        page.route(source, lambda route: route.fulfill(content_type='text/html', body='''
+            <meta charset="utf-8"><style>fieldset {margin-bottom: 480px}</style>
+            <form onsubmit="window.submitted = true; event.preventDefault()">
+              <fieldset><legend>第一题</legend><textarea></textarea></fieldset>
+              <fieldset><legend>第二题</legend><textarea></textarea></fieldset>
+              <fieldset><legend>第三题</legend><textarea readonly></textarea></fieldset>
+              <fieldset><legend>第四题</legend><textarea></textarea></fieldset>
+              <fieldset><legend>第五题</legend><textarea>手填内容</textarea></fieldset>
+              <fieldset><legend>第六题 &#57344;</legend><textarea></textarea></fieldset>
+              <button type="submit">交卷</button>
+            </form>
+        '''))
+        page.goto(source)
+        fields = page.locator('textarea')
+
+        class Embedded:
+            navigation_revision = 1
+            interactive = True
+            rect = (0, 0, 800, 600)
+
+            def snapshot(self):
+                return {'phase': 'ready', 'url': page.url}
+
+            @contextmanager
+            def agent_session(self, cancelled):
+                # A fresh browser-tool session mirrors reattaching to WebView2.
+                yield AgentBrowser(page, source, cancelled)
+
+        embedded = Embedded()
+        owner = SimpleNamespace(embedded_browser=embedded, demo=False, watchdog=True,
+                                _busy=lambda: False, _alive=lambda: True, _lock=RLock(), closing=False)
+        panel = assessment_panel.AssessmentPanel(owner)
+        panel.key = 'fixture'
+        monkeypatch.setattr(panel, '_start', lambda _operation, work, done: done(work()))
+        provider_batches = []
+        review_batches = []
+
+        def review(rows, *_args, **_kwargs):
+            ids = [row['id'] for row in rows]
+            review_batches.append(ids)
+            if ids == ['2']:
+                return [dict(id='2', status='reviewed', answer='重试答案')]
+            return [dict(id='1', status='reviewed', answer='第一题答案'),
+                    dict(id='2', status='withheld', answer=None, reason='复核分歧'),
+                    dict(id='3', status='reviewed', answer='第三题答案'),
+                    dict(id='5', status='reviewed', answer='手填内容')]
+
+        def agent(_key, _messages, *, tools, execute, **kwargs):
+            if not tools:
+                return {'text': '一般聊天'}
+            assert kwargs['model'] == options['model'] and kwargs['effort'] == options['effort']
+            batch = execute('read_questions', {'start': 0})
+            ids = [row['id'] for row in batch['questions']]
+            provider_batches.append(ids)
+            if ids == ['2']:
+                assert {tool['name'] for tool in tools} == {
+                    'read_questions', 'fill_reviewed_answers', 'resolve_answer_conflict', 'defer_task'}
+                assert execute('fill_reviewed_answers', {'answers': [dict(id='1', answer='不得改写')]})['error']
+                proposals = [dict(id='2', answer='重试答案')]
+            else:
+                proposals = [dict(id=qid, answer='候选') for qid in ['1', '2', '3', '5']]
+            execute('fill_reviewed_answers', {'answers': proposals})
+            return {'text': '模型答复'}
+
+        monkeypatch.setattr(assessment_tools, 'review_questions', review)
+        monkeypatch.setattr(assessment_panel, 'run_agent', agent)
+        panel.action('assessment_run_current', options)
+        receipt = panel._review_snapshot()
+        receipt_id = receipt['receipt_id']
+        assert [row['status'] for row in receipt['items']] == [
+            'filled', 'withheld', 'failed', 'missing', 'manual', 'manual']
+        assert receipt['page_save']['state'] == 'unverified'
+        assert receipt['submission']['state'] == 'blocked'
+        assert receipt['items'][0]['answer_preview'] == '第一题答案'
+        assert '手填内容' not in json.dumps(receipt, ensure_ascii=False)
+        panel.action('assessment_chat', {**options, 'text': '普通聊天', 'read_page': False})
+        assert panel._review_snapshot() == receipt
+
+        panel.action('assessment_locate_question', {'id': '4', 'receipt_id': receipt_id})
+        fourth = page.locator('fieldset').nth(3).get_by_text('第四题')
+        assert fourth.evaluate('el => el.getBoundingClientRect().top < innerHeight && el.getBoundingClientRect().top > 0')
+        with pytest.raises(ValueError, match='回执已过期'):
+            panel.action('assessment_retry_question', {'id': '2', 'receipt_id': 'old', **options})
+        panel.action('assessment_retry_question', {'id': '2', 'receipt_id': receipt_id, **options})
+        assert provider_batches == [['1', '2', '3', '4', '5', '6'], ['2']]
+        assert review_batches == [['1', '2', '3', '5'], ['2']]
+        assert fields.evaluate_all('nodes => nodes.map(el => el.value)') == [
+            '第一题答案', '重试答案', '', '', '手填内容', '']
+        updated = panel._review_snapshot()
+        assert updated['receipt_id'] == receipt_id and updated['items'][1]['status'] == 'filled'
+        assert updated['items'][1]['answer_preview'] == '重试答案'
+        assert updated['items'][:1] + updated['items'][2:] == receipt['items'][:1] + receipt['items'][2:]
+        assert not page.evaluate('Boolean(window.submitted)')
+
+        # The old receipt cannot retarget a replacement node on the same URL.
+        fields.nth(3).evaluate('el => el.replaceWith(el.cloneNode(true))')
+        with pytest.raises(ValueError, match='控件已变化'):
+            panel.action('assessment_retry_question', {'id': '4', 'receipt_id': receipt_id, **options})
+        assert panel._review_snapshot()['stale']
+        assert len(provider_batches) == 2
+
+
+def test_single_question_retry_keeps_manual_answer_entered_during_review(monkeypatch):
+    source = 'https://study.test/fixture'
+    with sync_playwright() as engine, engine.chromium.launch(channel='msedge', headless=True) as edge:
+        page = edge.new_page()
+        page.route(source, lambda route: route.fulfill(content_type='text/html', body='''
+            <meta charset="utf-8">
+            <fieldset><legend>填空</legend><textarea></textarea></fieldset>
+            <script>window.edits = 0;
+            document.querySelector('textarea').addEventListener('input', () => { window.edits++; });</script>
+        '''))
+        page.goto(source)
+        browser = AgentBrowser(page, source, lambda: False)
+        capture = browser.read_assessment_page()
+        panel = assessment_panel.AssessmentPanel(None)
+
+        def review(_rows, *_args, **_kwargs):
+            page.locator('textarea').fill('相同答案')
+            return [dict(id='1', status='reviewed', answer='相同答案')]
+
+        def agent(_key, _messages, *, execute, **_kwargs):
+            execute('read_questions', {'start': 0})
+            result = execute('fill_reviewed_answers', {'answers': [dict(id='1', answer='相同答案')]})
+            assert not result['filled']
+            return {'text': '模型答复'}
+
+        monkeypatch.setattr(assessment_tools, 'review_questions', review)
+        monkeypatch.setattr(assessment_panel, 'run_agent', agent)
+        result, _ = panel._retry_question(browser, capture, '1', 'fixture', {}, lambda: False)
+        assert result['status'] == 'manual' and not result['can_retry']
+        assert page.locator('textarea').input_value() == '相同答案'
+        assert page.evaluate('window.edits') == 1
+
+
+def test_review_preview_uses_choice_text_and_separate_multiblank_values(monkeypatch):
+    source = 'https://study.test/fixture'
+    with sync_playwright() as engine, engine.chromium.launch(channel='msedge', headless=True) as edge:
+        page = edge.new_page()
+        page.route(source, lambda route: route.fulfill(content_type='text/html', body='''
+            <meta charset="utf-8">
+            <fieldset><legend>选择</legend>
+              <label><input name="q" type="radio">选项甲</label>
+              <label><input name="q" type="radio">选项乙</label>
+            </fieldset>
+            <div data-question-id="blank">
+              <div data-question-stem>区域<input type="text">点位<input type="text"></div>
+            </div>
+        '''))
+        page.goto(source)
+        browser = AgentBrowser(page, source, lambda: False)
+        tools = BrowserAgentTools(browser, 'fixture', fill=True, cancelled=lambda: False, on_event=lambda _: None)
+        tools.execute('read_questions', {'start': 0})
+        answers = {'1': '2', '2': '第一个空', '3': '第二个空'}
+        monkeypatch.setattr(assessment_tools, 'review_questions', lambda rows, *_a, **_kw: [
+            dict(id=row['id'], status='reviewed', answer=answers[row['id']]) for row in rows])
+        tools.execute('fill_reviewed_answers', {'answers': [dict(id=qid, answer=answer) for qid, answer in answers.items()]})
+        embedded = SimpleNamespace(navigation_revision=1)
+        panel = assessment_panel.AssessmentPanel(SimpleNamespace(embedded_browser=embedded, _lock=RLock()))
+        panel._publish_review(browser, tools, tools.finish(), embedded, 1, lambda: False)
+        items = panel._review_snapshot()['items']
+        assert [item['answer_preview'] for item in items] == ['选项乙', '第一个空', '第二个空']
+        assert all(item['status'] == 'filled' for item in items)
+        assert '第 1 / 2 空' in items[1]['stem'] and '第 2 / 2 空' in items[2]['stem']
+
+        page.locator('input[type=text]').first.fill('用户改写')
+        panel._publish_review(browser, tools, tools.finish(), embedded, 1, lambda: False)
+        edited = panel._review_snapshot()['items'][1]
+        assert edited['status'] == 'manual' and 'answer_preview' not in edited
+
+
+@pytest.mark.parametrize('announcement,confirmed', [
+    ('page', True), ('preexisting', False), ('other-question', False),
+    ('autosave-copy', False), ('unverified-write', False),
+])
+def test_current_page_save_requires_new_page_feedback_from_a_verified_write(announcement, confirmed):
+    source = 'https://study.test/fixture'
+    with sync_playwright() as engine, engine.chromium.launch(channel='msedge', headless=True) as edge:
+        page = edge.new_page()
+        page.route(source, lambda route: route.fulfill(content_type='text/html', body='''
+            <meta charset="utf-8">
+            <fieldset id="q1"><legend>作答</legend><textarea></textarea></fieldset>
+            <fieldset id="q2"><legend>其它题</legend><textarea></textarea></fieldset>
+        '''))
+        page.goto(source)
+        page.evaluate('''announcement => {
+          const notify = (scope, text) => {
+            const toast = document.createElement('div');
+            toast.setAttribute('role', 'status');
+            toast.textContent = text;
+            scope.append(toast);
+          };
+          const input = document.querySelector('#q1 textarea');
+          if (announcement === 'preexisting') notify(document.body, '答案保存成功');
+          input.addEventListener('input', () => {
+            if (announcement === 'preexisting') return;
+            const scope = announcement === 'other-question' ? document.querySelector('#q2') : document.body;
+            notify(scope, announcement === 'autosave-copy' ? '答案将自动保存' : '答案保存成功');
+            if (announcement === 'unverified-write') input.value = '';
+          });
+        }''', announcement)
+        browser = AgentBrowser(page, source, lambda: False)
+        capture = browser.read_assessment_page()
+        result = browser.fill_assessment_answers(capture, {'1': '答案'}, cancelled=lambda: False)
+        assert ('page_save' in result) == confirmed
+        if confirmed:
+            assert result['page_save'] == {'state': 'confirmed', 'message': '答案保存成功'}
+            assert result['filled'] == ['1']

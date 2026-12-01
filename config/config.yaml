@@ -21,7 +21,7 @@ reading_characters_per_minute: 400
 # 只点明确的阅读确认按钮，不点击答题、考试或提交按钮。
 article_finish_labels: [我已阅读, 已阅读, 完成阅读]
 article_selectors: ['.graph-content', '.article-content', 'article', '.content-body']
-# 未登录核验前保持空。视频通过课程页面中的任务名称打开。
-# 可在实站核验后填写路径模板，变量为 classroom_id 和 leaf_id。
+# 默认通过课程目录的任务入口打开。校园定制站可配置已核验的直达路径，
+# 变量为 classroom_id 和 leaf_id。
 video_path_template: ''
-article_path_template: /v2/web/lms/{classroom_id}/graph/{leaf_id}
+article_path_template: ''

@@ -31,8 +31,11 @@ class Store:
             ''')
             # Serialize this migration with workers opening an older database.
             db.execute('BEGIN IMMEDIATE')
-            if 'available_from' not in {r['name'] for r in db.execute('PRAGMA table_info(tasks)')}:
+            fields = {r['name'] for r in db.execute('PRAGMA table_info(tasks)')}
+            if 'available_from' not in fields:
                 db.execute('ALTER TABLE tasks ADD COLUMN available_from REAL')
+            if 'completion_known' not in fields:
+                db.execute('ALTER TABLE tasks ADD COLUMN completion_known INTEGER')
 
     @contextmanager
     def db(self):
@@ -47,11 +50,14 @@ class Store:
 
     def set(self, key, value):
         with self.db() as db:
-            # 使用数据库内的条件比较；多个进程修改控制状态时不能依赖内存缓存。
-            # 无变化的状态不生成 WAL 写入，降低 GUI/守护进程同时轮询时的磁盘负担。
-            db.execute('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE '
-                       'SET value=excluded.value WHERE meta.value<>excluded.value',
-                       (key, json.dumps(value, ensure_ascii=False)))
+            self._set_meta(db, key, value)
+
+    @staticmethod
+    def _set_meta(db, key, value):
+        # 无变化的状态不生成 WAL 写入，降低 GUI/守护进程同时轮询时的磁盘负担。
+        db.execute('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE '
+                   'SET value=excluded.value WHERE meta.value<>excluded.value',
+                   (key, json.dumps(value, ensure_ascii=False)))
 
     def get(self, key, default=None):
         with self.db() as db:
@@ -60,16 +66,35 @@ class Store:
 
     def merge_course(self, account, classroom_id, tasks):
         with self.db() as db:
+            observed = time.time()
             db.execute('UPDATE tasks SET active=0 WHERE account=? AND classroom_id=?', (account, classroom_id))
             for task in tasks:
-                task = dict(task, account=account, updated=time.time(), active=1)
+                task = dict(task, account=account, updated=observed, active=1)
                 columns = list(task)
                 keep = {'key'}
                 if window_reason(None, task) and not task.get('evidence'):
-                    keep.update(('state', 'progress', 'evidence', 'attempts', 'note'))
+                    keep.update(('state', 'progress', 'evidence', 'attempts', 'note', 'completion_known'))
                 update = ','.join(f'{c}=excluded.{c}' for c in columns if c not in keep)
                 db.execute(f"INSERT INTO tasks({','.join(columns)}) VALUES({','.join('?' for _ in columns)}) "
                            f'ON CONFLICT(key) DO UPDATE SET {update}', tuple(task.values()))
+            self._record_course_scan(db, account, classroom_id, observed)
+
+    def fail_course_scan(self, account, classroom_id):
+        with self.db() as db:
+            observed = time.time()
+            db.execute('UPDATE tasks SET state=?, note=?, updated=? WHERE account=? AND classroom_id=? '
+                       'AND active=1 AND state<>? AND (state IS NOT ? OR note IS NOT ?)',
+                       ('needs_adapter', '该课程本次扫描失败', observed, account, classroom_id,
+                        'completed', 'needs_adapter', '该课程本次扫描失败'))
+            self._record_course_scan(db, account, classroom_id, -observed)
+
+    def _record_course_scan(self, db, account, classroom_id, observed):
+        # Store scan success and empty inventories atomically with the course rows.
+        key = 'course_task_scans:' + account
+        previous = db.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        scans = json.loads(previous[0]) if previous else {}
+        scans[str(classroom_id)] = observed
+        self._set_meta(db, key, scans)
 
     def catalog(self, account=None):
         account = account or self.get('account', {}).get('id', '')

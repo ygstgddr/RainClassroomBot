@@ -8,15 +8,16 @@ from browser.assessment_route import EXAM_ORIGIN, assessment_origin
 from browser.assessment_metadata import landing_details, requires_file
 from core.courses import window_reason
 from browser.visibility import visible_security_challenge
+from browser.article_page import article_route
 
 
-VUE_ASSESSMENT_ENTRY = r"""({classroom, leafId, leafType, title}) => {
+VUE_TASK_ENTRY = r"""({classroom, leafId, leafType, title}) => {
     const normalize = value => String(value || '').replace(/\s+/g, ' ').trim();
     const matches = [];
     for (const row of document.querySelectorAll('.leaf-detail')) {
         if (row.closest('.is-custom-leaf') || !row.getClientRects().length ||
             getComputedStyle(row).visibility !== 'visible') continue;
-        // The assessment row is rendered by leaf-detail through ElTooltip.
+        // The course row is rendered by leaf-detail through ElTooltip.
         const tooltip = row.__vue__;
         const component = tooltip?.$options?.name === 'ElTooltip' ? tooltip.$parent : tooltip;
         const name = component?.$options?.name || component?.$options?._componentTag;
@@ -160,10 +161,10 @@ class EdgeManager:
                         # 整行右侧属于知识点容器；点击标题才能触发叶子任务
                         # 自己的 handler（网站在 .leaf-detail 上阻止事件冒泡）。
                         identified.append(row.get_by_text(task['title'], exact=True))
-            if require_id and task.get('leaf_type') in (5, 6, 9) and base.netloc:
+            if require_id and task.get('leaf_type') in (3, 5, 6, 9) and base.netloc:
                 frame_url = urlsplit(frame.url)
                 if (frame_url.scheme, frame_url.netloc) == (base.scheme, base.netloc):
-                    handle = await frame.evaluate_handle(VUE_ASSESSMENT_ENTRY, {
+                    handle = await frame.evaluate_handle(VUE_TASK_ENTRY, {
                         'classroom': str(task['classroom_id']), 'leafId': leaf_id,
                         'leafType': task['leaf_type'], 'title': task['title'],
                     })
@@ -208,8 +209,8 @@ class EdgeManager:
                     if 'rain-tabs__nav-item--active' not in (await tab.get_attribute('class') or '').split():
                         await tab.click(timeout=3000)
                     content_selected = True
-            entry = (await self.task_entry(task, require_id=True) if entry_allowed is not None
-                     else await self.task_entry(task))
+            require_id = entry_allowed is not None or task.get('kind') == 'article'
+            entry = await self.task_entry(task, require_id=require_id) if require_id else await self.task_entry(task)
             if entry is not None:
                 return entry
             await asyncio.sleep(.5)
@@ -245,6 +246,10 @@ class EdgeManager:
         # 某些页面在新标签播放；短轮询用于发现页面，而非等待任务完成。
         for _ in range(6):
             pages = [p for p in self.context.pages if p not in before]
+            if task['kind'] == 'article':
+                pages = [p for p in pages if article_route(p.url, self.config, task)]
+                if len(pages) > 1:
+                    raise AdaptationRequired('打开了多个匹配的图文页面，无法唯一确认')
             if pages:
                 if self.embedded:
                     raise AdaptationRequired('任务打开了独立弹窗，当前内置浏览器无法确认任务页面')

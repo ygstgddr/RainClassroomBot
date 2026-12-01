@@ -50,6 +50,8 @@ def test_partial_scan_reports_errors_and_incremental_progress(tmp_path):
     assert (result['completed'], result['failed'], result['tasks']) == (2, 1, 1)
     assert len(store.rows()) == 1
     assert store.get('scan_progress')['current'] == []
+    scans = store.get('course_task_scans:a')
+    assert scans['10'] < 0 < scans['11']
 
 
 def test_all_failed_scan_is_not_empty_success_and_cannot_execute(tmp_path):

@@ -1,6 +1,7 @@
 """Independent, read-only inventory across the account's course catalog."""
 import asyncio
 import hashlib
+import time
 
 from core.errors import LoginRequired
 from core.courses import window_reason, timestamp
@@ -13,7 +14,7 @@ async def scan_assessments(adapter, store, concurrency):
 
     details_key = 'assessment_details:' + str(report.get('account') or '')
     observed = store.get(details_key, {})
-    report.update(phase='running', courses=0, finished=0, tasks=[], failed=[])
+    report.update(phase='running', courses=0, finished=0, tasks=[], failed=[], started=time.time())
     completed = False
 
     def active():

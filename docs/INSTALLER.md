@@ -2,7 +2,7 @@
 
 ## 安装
 
-双击 `RainClassroomBot-0.8.8-Windows-x64-Setup.exe`，阅读说明后选择安装目录，按需勾选桌面快捷方式。默认安装到 `%LOCALAPPDATA%\Programs\RainClassroomBot`，仅供当前 Windows 用户使用，无需管理员权限。
+从 [GitHub 正式版发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest) 下载以 `Windows-x64-Setup.exe` 结尾的文件。双击运行，选择安装目录，按需勾选桌面快捷方式。默认安装到 `%LOCALAPPDATA%\Programs\RainClassroomBot`，仅供当前 Windows 用户使用，无需管理员权限。
 
 安装包已包含 Python 与程序依赖；电脑仍需安装 Microsoft Edge 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/consumer/)。安装器不会自动下载安装浏览器组件。安装完成后可以从开始菜单打开程序。
 
@@ -19,7 +19,7 @@
 
 只检查本项目 GitHub 正式版，不自动安装、不降级。源码或演示模式可以查看更新，但不能启动覆盖安装。缺少安装包、缺少校验信息、网络失败或文件校验失败时会提示重试或查看发布页；已安装文件不会被下载过程修改。安装程序若被系统阻止，工作台保留窗口，任务维持暂停。
 
-第一次使用此功能，需要先安装包含更新模块的新版本；旧版不会凭空出现新按钮。本轮仅更新源码，尚未构建或发布包含此功能的安装包。
+从 0.8.6 或更早版本升级时，请使用下方的手动覆盖步骤。
 
 ### 手动覆盖
 
