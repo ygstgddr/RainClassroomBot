@@ -46,6 +46,29 @@ class Watchdog(threading.Thread):
         self.typing_queue = None
         self.typing_generation = ''
         self.typing_lock = threading.Lock()
+        self.live_lock = threading.Lock()
+        self.live_pipe = None
+
+    def classroom_action(self, command):
+        """One short-lived request at a time. Never persist or replay a command."""
+        if not self.live_lock.acquire(blocking=False):
+            raise ValueError('已有课堂操作正在进行。')
+        try:
+            pipe = self.live_pipe
+            if not pipe or self.stop_event.is_set():
+                raise ValueError('课堂连接已断开。')
+            nonce = uuid.uuid4().hex
+            pipe.send((nonce, time.monotonic() + 2, command))
+            end = time.monotonic() + 13
+            while pipe.poll(max(0, end - time.monotonic())):
+                received, response = pipe.recv()
+                if received == nonce:
+                    return response
+        except (OSError, EOFError, ValueError):
+            pass
+        finally:
+            self.live_lock.release()
+        raise ValueError('未收到课堂回执，请先到官方课堂核对结果，避免重复提交。')
 
     def submit_typing(self, command):
         with self.typing_lock:
@@ -81,6 +104,9 @@ class Watchdog(threading.Thread):
             pass
 
     def cleanup(self):
+        if self.live_pipe is not None:
+            self.live_pipe.close()
+            self.live_pipe = None
         self._discard_typing()
         self.remember_children()
         kill_owned(self.owned)
@@ -92,6 +118,7 @@ class Watchdog(threading.Thread):
         self.owned = {}
 
     def launch(self):
+        self.store.set('live_auto', {})
         now = time.time()
         self.store.set('heartbeat', now)
         self.store.set('page_heartbeat', now)
@@ -104,8 +131,13 @@ class Watchdog(threading.Thread):
         self.store.set('typing_status', {'phase': 'idle', 'target': None, 'sent': 0,
             'total': 0, 'speed': 20, 'generation': self.typing_generation,
             'message': '请先指定受管理 Edge 内的输入框'})
+        self.live_pipe, child = context.Pipe()
+        worker_config['live_pipe'] = child
         self.process = context.Process(target=self.worker_target, args=(worker_config,), daemon=False)
-        self.process.start()
+        try:
+            self.process.start()
+        finally:
+            child.close()
         self.remember_children()
         self.store.set('worker_pid', self.process.pid)
 

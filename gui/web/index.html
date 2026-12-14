@@ -41,6 +41,10 @@
     <symbol id="i-keyboard" viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.01M10 9h.01M14 9h.01M18 9h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 15h10"/></symbol>
     <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-live" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M7.7 7.7a6 6 0 0 0 0 8.6m8.6 0a6 6 0 0 0 0-8.6M4.8 4.8a10.2 10.2 0 0 0 0 14.4m14.4 0a10.2 10.2 0 0 0 0-14.4"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M18 8a6 6 0 0 0-12 0c0 6-2.5 7-2.5 8.5h17C20.5 15 18 14 18 8Zm-8 12a2 2 0 0 0 4 0"/></symbol>
+    <symbol id="i-expand" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5m-5 11h5v-5M4 15v5h5"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></symbol>
   </defs></svg>
   <header id="window-titlebar" class="window-titlebar" aria-label="工作台窗口">
     <div class="window-caption pywebview-drag-region"><span id="window-caption">桌面工作台</span></div>
@@ -59,6 +63,7 @@
       <p class="nav-caption">工作空间</p>
       <nav class="navigation">
         <button class="nav-button is-active" data-page="courses" title="我的课程" aria-current="page"><svg class="icon"><use href="#i-grid"/></svg><span>我的课程</span><span id="nav-course-count" class="nav-number">0</span></button>
+        <button class="nav-button" data-page="live" title="实时课堂" hidden><svg class="icon"><use href="#i-live"/></svg><span>实时课堂</span><span id="nav-live-indicator" class="live-nav-indicator" aria-hidden="true" hidden></span></button>
         <button class="nav-button" data-page="tasks" title="任务队列"><svg class="icon"><use href="#i-list"/></svg><span>任务队列</span><span id="nav-task-count" class="nav-number">0</span></button>
         <button class="nav-button" data-page="activity" title="运行记录"><svg class="icon"><use href="#i-activity"/></svg><span>运行记录</span><span id="nav-error-dot" class="error-dot" hidden></span></button>
         <button class="nav-button" data-page="browser" title="浏览器" hidden><svg class="icon"><use href="#i-globe"/></svg><span>浏览器</span></button>
@@ -131,9 +136,99 @@
         </section>
       </div>
       <div class="page-host">
+        <section id="page-live" class="page-panel live-page" aria-labelledby="live-heading" hidden>
+          <header class="live-header glass">
+            <span class="live-emblem" aria-hidden="true"><svg class="icon"><use href="#i-live"/></svg></span>
+            <div class="live-header-copy"><h1 id="live-heading">实时课堂</h1><p id="live-status" role="status">等待连接学习账号。</p></div>
+            <div class="live-top-actions">
+              <button class="glass-button compact-button" type="button" id="live-background" data-action="window_background" title="隐藏至系统托盘，双击图标恢复，右键可停止答题或退出">后台运行</button>
+              <button id="live-monitor" class="primary-button compact-button" type="button" role="switch" aria-label="课堂监测" aria-checked="false" data-action="live_toggle"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span id="live-monitor-label">开启监测</span></button>
+            </div>
+          </header>
+          <div class="live-preferences glass" aria-label="课堂通知设置">
+            <span class="live-preferences-icon" aria-hidden="true"><svg class="icon"><use href="#i-bell"/></svg></span>
+            <div><strong>课堂提醒</strong><p>开课、签到提示、点名、随堂练习与公告</p></div>
+            <label class="live-toggle"><input id="live-notify" type="checkbox" role="switch" aria-label="课堂提醒"><span class="live-switch-track" aria-hidden="true"></span></label>
+            <label class="live-toggle live-sound-toggle"><span>声音</span><input id="live-sound" type="checkbox" role="switch"><span class="live-switch-track" aria-hidden="true"></span></label>
+          </div>
+          <div class="live-columns">
+            <div class="live-column">
+              <section class="live-card glass" aria-labelledby="live-lessons-title">
+                <div class="live-card-head"><div><h2 id="live-lessons-title">课堂列表</h2><p>打开本班课堂后，可在这里接收随堂题。</p></div><button id="live-open-browser" class="glass-button compact-button" type="button" data-action="live_open_browser"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg>打开学习浏览器</button></div>
+                <ul id="live-lessons" class="live-lesson-list" hidden></ul>
+                <div id="live-lessons-empty" class="live-empty"><svg class="icon" aria-hidden="true"><use href="#i-video"/></svg><strong id="live-lessons-empty-title">课堂监测已关闭</strong><p id="live-lessons-empty-text">开启监测后，在学习浏览器中打开课堂页面。</p></div>
+              </section>
+              <section class="live-card live-deck glass" aria-labelledby="live-slides-title">
+                <div class="live-card-head"><div><h2 id="live-slides-title">课堂课件</h2><p id="live-deck-title"></p></div><button id="live-follow" class="glass-button compact-button live-follow" type="button" data-action="live_follow" aria-pressed="true" disabled><svg class="icon" aria-hidden="true"><use href="#i-target"/></svg>跟随教师</button></div>
+                <div id="live-slide-empty" class="live-empty live-empty-slide"><svg class="icon" aria-hidden="true"><use href="#i-slides"/></svg><strong>等待课堂课件</strong><p>老师推送的课件页会显示在这里。</p></div>
+                <div id="live-slide-gallery" hidden>
+                  <div class="live-slide-controls">
+                    <div class="live-slide-nav" aria-label="课件翻页">
+                      <button id="live-slide-prev" class="glass-button live-page-arrow live-prev" type="button" data-action="live_prev" aria-label="上一页" title="上一页"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                      <span id="live-slide-position" aria-live="polite"></span>
+                      <button id="live-slide-next" class="glass-button live-page-arrow" type="button" data-action="live_next" aria-label="下一页" title="下一页"><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+                    </div>
+                    <div class="live-slide-exports" aria-label="课件保存和导出">
+                      <button id="live-save-image" class="glass-button compact-button" type="button" data-action="live_export_jpg"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>本页 JPG</button>
+                      <button id="live-save-page" class="glass-button compact-button" type="button" data-action="live_export_page">本页 PDF</button>
+                      <button id="live-save-all" class="glass-button compact-button" type="button" data-action="live_export_all">整套 PDF</button>
+                    </div>
+                  </div>
+                  <p id="live-export-status" class="live-export-status" role="status" hidden></p>
+                  <div class="live-slide-stage" id="live-slide-stage" aria-label="课件预览" aria-busy="false">
+                    <img id="live-slide-image" alt="" hidden>
+                    <div id="live-slide-preview-message" class="live-slide-preview-message"><svg class="icon" aria-hidden="true"><use href="#i-slides"/></svg><p id="live-image-status" role="status"></p><button id="live-image-retry" class="glass-button compact-button" type="button" data-action="live_retry_image" hidden>重新加载</button></div>
+                    <button id="live-slide-zoom" class="glass-button live-slide-zoom" type="button" data-action="live_zoom" aria-label="放大当前页" title="放大当前页" disabled><svg class="icon" aria-hidden="true"><use href="#i-expand"/></svg></button>
+                  </div>
+                  <p id="live-slide-text" class="live-slide-text" hidden></p>
+                  <ul id="live-thumbnails" class="live-thumb-list" aria-label="课件页码"></ul>
+                  <p class="live-data-note">仅导出已同步页。关闭监测后会清除临时课件。</p>
+                </div>
+              </section>
+            </div>
+            <div class="live-column">
+              <section id="live-countdown" class="live-countdown glass" aria-labelledby="live-countdown-title" hidden><svg class="icon" aria-hidden="true"><use href="#i-clock"/></svg><strong id="live-countdown-title">随堂练习倒计时</strong><time id="live-countdown-time" role="timer" aria-live="off"></time></section>
+              <section id="live-quiz" class="live-card glass" aria-labelledby="live-quiz-title" hidden>
+                <div class="live-card-head"><h2 id="live-quiz-title">随堂答题</h2><button id="live-read" class="glass-button" type="button" data-action="live_question">读取当前题</button></div>
+                <div class="live-auto-row">
+                  <div><strong>自动答题并提交</strong><p id="live-auto-course"></p></div>
+                  <label class="live-toggle"><input id="live-auto" type="checkbox" role="switch" aria-label="自动答题并提交" aria-describedby="live-auto-note"><span class="live-switch-track"></span></label>
+                </div>
+                <p id="live-auto-note" class="live-data-note">仅本节课。题目和必要的课件文字会发给 DeepSeek Flash，答案会直接提交，可能出错并产生 API 费用。倒计时结束后，网页仍开放提交时会尝试补交。</p>
+                <p id="live-auto-status" role="status" hidden></p>
+                <details id="live-receipts" hidden><summary>本节答题记录</summary><ol id="live-auto-list"></ol></details>
+                <strong id="live-stem" hidden></strong>
+                <div id="live-fields"></div>
+                <p id="live-quiz-status" role="status"></p>
+                <div class="live-quiz-actions">
+                  <button type="button" class="text-button" data-action="live_open_browser">查看课堂</button>
+                  <button type="button" class="glass-button" id="live-edit" data-action="live_edit" hidden>修改</button>
+                  <button type="button" class="primary-button compact-button" id="live-confirm" data-action="live_confirm" hidden>核对答案</button>
+                </div>
+              </section>
+              <section class="live-card live-timeline glass" aria-labelledby="live-timeline-title">
+                <div class="live-card-head"><h2 id="live-timeline-title">课堂时间线</h2><svg class="icon live-card-icon" aria-hidden="true"><use href="#i-clock"/></svg></div>
+                <p id="live-timeline-empty" class="live-inline-empty">暂无课堂事件。开课、点名和课件推送会记在这里。</p>
+                <ol id="live-events" class="live-events" hidden></ol>
+              </section>
+              <section class="live-card live-ai glass" aria-labelledby="live-ai-heading">
+                <div class="live-card-head"><div><h2 id="live-ai-heading">AI 课堂笔记</h2><p>整理已同步的课堂内容或针对课件提问。</p></div><svg class="icon live-card-icon" aria-hidden="true"><use href="#i-sparkles"/></svg></div>
+                <p id="live-ai-hint" class="live-inline-empty" role="status"></p>
+                <div id="live-ai-answer" class="live-ai-answer" tabindex="0" aria-label="AI 回复" hidden></div>
+                <form id="live-ask-form" class="live-ask-form">
+                  <textarea id="live-question" rows="2" maxlength="2000" aria-label="课堂问题" placeholder="输入你的课堂问题…" required></textarea>
+                  <label class="live-ai-scope" for="live-ai-scope"><span class="sr-only">问题范围</span><select id="live-ai-scope"><option value="current">当前课件页</option><option value="all">整堂课</option></select></label>
+                  <button id="live-ask" class="glass-button compact-button" type="submit">发送提问</button>
+                </form>
+                <button id="live-notes" class="glass-button compact-button live-notes-button" type="button" data-action="live_notes"><svg class="icon" aria-hidden="true"><use href="#i-sparkles"/></svg>生成课堂笔记</button>
+                <p class="live-data-note">提问或生成笔记时，会把所选课件文字、课堂记录和问题发给 DeepSeek。图片页在本机识别，不上传图片。</p>
+              </section>
+            </div>
+          </div>
+        </section>
         <section id="page-browser" class="page-panel" aria-label="浏览器" hidden>
           <div id="browser-panel" class="browser-panel glass">
-            <div class="browser-heading"><strong>学习浏览器</strong><span id="browser-status" role="status"></span><button id="browser-assessment-tools" class="glass-button compact-button assessment-launch" data-action="assessment_toggle" type="button" aria-controls="assessment-panel" aria-expanded="false" hidden><span id="assessment-launch-label">自动答题(实验性)</span><span id="assessment-launch-state" hidden></span></button><button class="text-button" data-action="settings" type="button">站点与设置</button></div>
+            <div class="browser-heading"><strong>学习浏览器</strong><span id="browser-status" role="status"></span><button id="browser-return-live" class="text-button" data-page="live" type="button" hidden>返回实时课堂</button><button id="browser-assessment-tools" class="glass-button compact-button assessment-launch" data-action="assessment_toggle" type="button" aria-controls="assessment-panel" aria-expanded="false" hidden><span id="assessment-launch-label">自动答题(实验性)</span><span id="assessment-launch-state" hidden></span></button><button class="text-button" data-action="settings" type="button">站点与设置</button></div>
             <form id="browser-address-form" class="browser-toolbar" aria-label="浏览器工具栏">
               <button class="glass-button" data-browser-command="back" type="button" aria-label="返回" title="返回">←</button>
               <button class="glass-button" data-browser-command="forward" type="button" aria-label="前进" title="前进">→</button>
@@ -363,6 +458,7 @@
     </div>
     <footer class="login-footer"><span id="login-version"></span></footer>
   </main>
+  <dialog id="live-zoom-dialog" class="live-zoom-dialog glass" aria-labelledby="live-zoom-title"><header><h2 id="live-zoom-title">课件预览</h2><form method="dialog"><button class="icon-button" type="submit" aria-label="关闭课件预览" autofocus><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></form></header><img id="live-zoom-image" alt=""></dialog>
   <div id="settings-overlay" class="modal-overlay" hidden><section class="modal glass" role="dialog" aria-modal="true" aria-labelledby="settings-title"><div class="modal-heading"><span class="modal-icon"><svg class="icon"><use href="#i-globe"/></svg></span><button class="icon-button" data-action="close_settings" aria-label="关闭设置"><svg class="icon"><use href="#i-close"/></svg></button></div><h2 id="settings-title">站点与设置</h2><p>输入你学校使用的雨课堂主页。每个站点独立保存登录与选课记录。</p><form id="site-form"><label class="form-label" for="site-url">网站地址</label><div class="site-input-row"><input id="site-url" type="url" placeholder="https://changjiang.yuketang.cn/web" required autocomplete="off"><button class="primary-button" id="site-submit" type="submit"><span>切换站点</span><svg class="icon"><use href="#i-arrow"/></svg></button></div><p id="site-error" class="field-error" aria-live="polite"></p></form><div class="form-label">常用站点</div><div id="site-history" class="site-history"></div><div class="settings-note"><svg class="icon"><use href="#i-shield"/></svg><span>在学习浏览器中完成登录，登录数据仅保存在本机。</span></div><section class="update-section" aria-labelledby="update-heading">
   <div class="update-heading"><div><h3 id="update-heading">软件更新</h3><span id="update-current">正在读取版本</span></div><span id="update-latest" class="update-version">GitHub 正式版</span></div>
   <p id="update-status" role="status" aria-live="polite">点击检查更新，查看最新正式版</p>
@@ -372,6 +468,21 @@
   <p id="update-hint" class="update-hint">安装前保存进度并退出工作台，保留登录状态、配置与任务记录。</p>
 </section><div class="modal-footer"><button class="glass-button compact-button" data-action="open_browser"><svg class="icon"><use href="#i-globe"/></svg>打开学习浏览器</button><button class="text-button" data-action="open_logs">查看日志</button></div></section></div>
   <div id="toast" class="toast glass" role="status" aria-live="polite" hidden><svg class="icon"><use href="#i-check"/></svg><span id="toast-text"></span></div>
+  <dialog id="support-dialog" aria-labelledby="support-title" aria-describedby="support-hint">
+    <header>
+      <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 21 3.6 12.7C-1.7 7.3 5.8.1 11.1 5.1l.9.9.9-.9C18.2.1 25.7 7.3 20.4 12.7Z"/></svg>
+      <h2 id="support-title" tabindex="-1" autofocus>支持开发者</h2>
+      <span id="support-hint">微信扫一扫</span>
+    </header>
+    <button type="button" id="support-image" aria-label="放大赞赏码" aria-pressed="false" title="点击放大赞赏码">
+      <img data-src="../assets/support.jpg" alt="微信赞赏码" draggable="false">
+    </button>
+    <p id="support-error" role="alert" hidden></p>
+    <footer>
+      <button type="button" id="support-done">我已赞赏，不再显示</button>
+      <button type="button" id="support-later">下次再说</button>
+    </footer>
+  </dialog>
   <script src="app.js"></script>
 </body>
 </html>

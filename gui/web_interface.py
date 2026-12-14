@@ -25,6 +25,8 @@ from core.sites import PRESETS, normalize_site, prepare_site, read_sites, save_s
 from core.task_types import AUTOMATED_KINDS, type_label
 from core.updater import UpdateManager
 from gui.assessment_panel import AssessmentPanel
+from gui.live_panel import LivePanel
+from gui.background import Background
 from gui.window_frame import WindowFrame
 
 
@@ -148,7 +150,13 @@ class WebInterface:
         self._filters = {'task_type': 'all', 'unfinished_only': True}
         self._typing_pending = None
         self.assessment = AssessmentPanel(self)
+        self.live = LivePanel(self)
+        self.background = Background(self)
         self._deferred_login = bool(defer_login and not demo)
+        # This choice belongs to the installation, across accounts and sites.
+        data_dir = Path(base_config['root']) / 'data' if base_config else store.path.parent
+        self._support_marker = data_dir / 'support-dismissed'
+        self._show_support = self._deferred_login and not self._support_marker.is_file()
         self._login_gate = self._deferred_login
         self._login_session = None
         self._login_error = ''
@@ -423,6 +431,8 @@ class WebInterface:
                 phase, message = 'awaiting_login', login_message
             selection_locked = (self.switching or self.closing or login_status == 'connecting') if self._login_gate else busy
             return {'version': self.version, 'demo': self.demo,
+                'show_support': self._show_support,
+                'live': self.live.snapshot(meta),
                 'development': not getattr(sys, 'frozen', False) and not self.demo,
                 'browser': self._browser_view(desired, worker_busy, typing, meta.get('browser_media', {})),
                 'assessment': self.assessment.snapshot(report, account_id, desired,
@@ -462,6 +472,16 @@ class WebInterface:
         if not isinstance(name, str) or (payload is not None and not isinstance(payload, dict)):
             return {'ok': False, 'message': '操作参数无效，请重试'}
         payload = payload or {}
+        # Export / browser replies can take seconds. Do not hold the snapshot lock.
+        if name in ('live_export', 'live_image', 'live_question', 'live_submit'):
+            try:
+                return self.live.action(name, payload)
+            except ValueError as exc:
+                return {'ok': False, 'message': _text(exc)}
+            except Exception:
+                if name not in ('live_export', 'live_image'):
+                    return {'ok': False, 'message': '课堂连接已中断，请打开课堂核对当前状态。'}
+                return {'ok': False, 'message': '无法读取或保存课件，请检查可用空间并重新同步'}
         if name == 'open_typing_window':
             if payload or not self.typing_window or self._login_gate:
                 return {'ok': False, 'message': '请先在工作台完成登录'}
@@ -507,7 +527,7 @@ class WebInterface:
                 return {'ok': False, 'message': f'操作暂未成功（{type(exc).__name__}），请查看运行记录后重试'}
 
     def _window_action(self, name, payload):
-        allowed = {'window_minimize', 'window_toggle_maximize', 'window_close', 'window_resize'}
+        allowed = {'window_minimize', 'window_toggle_maximize', 'window_close', 'window_resize', 'window_background'}
         if name not in allowed:
             raise ValueError('不支持的窗口操作')
         if not self.window or not self.window_frame:
@@ -519,7 +539,11 @@ class WebInterface:
             return {'ok': True, 'window': self.window_frame.snapshot()}
         if self.closing or self.closed:
             raise ValueError('程序正在关闭，状态会自动保存')
-        if name == 'window_minimize':
+        if name == 'window_background':
+            if not self.window_frame.snapshot().get('native_controls'):
+                raise ValueError('请在工作台主窗口使用后台运行。')
+            self.background.hide()
+        elif name == 'window_minimize':
             self.window_frame.minimize()
         elif name == 'window_toggle_maximize':
             self.window_frame.toggle_maximize()
@@ -531,6 +555,17 @@ class WebInterface:
         return {'ok': True, 'window': self.window_frame.snapshot()}
 
     def _action(self, name, payload):
+        if name == 'dismiss_support':
+            if not self._show_support or set(payload) != {'permanent'} or type(payload['permanent']) is not bool:
+                raise ValueError('赞赏提示选项无效')
+            if payload['permanent']:
+                try:
+                    self._support_marker.parent.mkdir(parents=True, exist_ok=True)
+                    self._support_marker.touch()
+                except OSError:
+                    raise ValueError('偏好保存失败，请重试或选择“下次再说”。') from None
+            self._show_support = False
+            return {'ok': True}
         if name == 'browser_command':
             browser = self.embedded_browser
             command = payload.get('command')
@@ -583,8 +618,14 @@ class WebInterface:
         if self._login_gate and name not in ('primary', 'switch_site', 'recover', 'open_logs', 'open_browser', 'none'):
             raise ValueError('请先点击登录并在 Edge 中完成登录')
         if name.startswith('assessment_'):
+            if name not in ('assessment_console', 'assessment_cancel', 'assessment_save_key', 'assessment_clear_chat') and self.store.get('live_auto'):
+                raise ValueError('请先停止实时课堂自动答题。')
             return self.assessment.action(name, payload)
+        if name.startswith('live_'):
+            return self.live.action(name, payload)
         if name.startswith('typing_'):
+            if name == 'typing_select' and self.store.get('live_auto'):
+                raise ValueError('请先停止实时课堂自动答题。')
             return self._typing_action(name, payload)
         if name == 'primary':
             desired = self.store.get('desired', 'idle')
@@ -796,6 +837,8 @@ class WebInterface:
         if url == self.active_site and self._alive() and not recover:
             return self._notify('当前已经是这个站点')
         self.switching = True
+        self.store.set('live_auto', {})
+        self.live.reset()
         self.assessment.reset(clear_chat=True)
         if self._deferred_login:
             self._login_gate = True
@@ -924,6 +967,8 @@ class WebInterface:
             if self.closing or self.closed:
                 return
             self.closing = True
+            self.store.set('live_auto', {})
+            self.live.reset()
             self.assessment.reset(clear_chat=True)
             self.assessment.key = ''
             self.updater.cancel()
@@ -964,5 +1009,9 @@ class WebInterface:
         with self._lock:
             self.closed = True
             window = self.window
+        try:
+            self.background.dispose()
+        except Exception:
+            self.store.event('托盘图标已不可用', '正在退出工作台')
         if window:
             window.destroy()

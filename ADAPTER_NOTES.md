@@ -1,5 +1,13 @@
 # 站点适配依据与未验证项
 
+## 课堂答题延时提交
+
+2026-12-14 依据 [AneryCoft/course_helper](https://github.com/AneryCoft/course_helper) 1.2.7 移植。`lib/api/course.dart` 的 `answer()` 在 `retry` 为真时把答案发到 `/api/v3/lesson/problem/retry`，请求体为 `{"problems":[{problemId, dt, problemType, result, retry_times: null}]}`；其中 `dt` 取题目下发时间（`lib/pages/presentation/connect.dart` 中 `unlockproblem.problem.dt`），不是本机当前时间。`lib/pages/presentation/ppt_view.dart` 只在倒计时归零后走这一分支，参考实现的「课堂答题延时提交」即指此事。
+
+对应实现：`browser/live_classroom.py` 从课件接口响应和发题事件里取出 `problemId`、`problemType`、`options[].key` 与发题时间；`browser/live_late.py` 在课堂页面内用同源 `fetch` 发送该请求，沿用页面的 Cookie 与 `csrftoken`；`browser/live_interaction.py` 在网页停止收题或拒收时调用它；`core/live_auto.py` 在页面已没有表单时用课件数据作答，再走同一路径。
+
+未验证项：参考实现用 App 的 `Authorization: Bearer <set-auth>` 调用该接口，本项目复用网页会话。网页端是否同样接受 Cookie 鉴权、`retry_times` 是否必填、是否另有 CSRF 头，需在真实课堂完成一次补交并观察响应后确认。接口返回非 0、HTTP 失败或没有响应时只记录原因，不会改用其他提交方式，也不会反复重交。
+
 ## 0.8.1 稀疏任务进度
 
 2026-10-20 使用用户提供的会话只读比对长江站同一课程的章节和进度接口，确认章节中的部分视频、图文任务在 `leaf_schedules` 中没有键；不是接口 HTTP 失败，也没有发现这些缺项使用另一种任务编号的证据。

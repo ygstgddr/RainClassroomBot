@@ -75,7 +75,8 @@ def site_config(base_config, value):
     url = normalize_site(value)
     parsed = urlsplit(url)
     origin = f'{parsed.scheme}://{parsed.netloc}'
-    result = dict(base_config, base_url=origin, entry_path=parsed.path, site_url=url)
+    result = dict(base_config, base_url=origin, entry_path=parsed.path, site_url=url,
+                  credential_root=base_config['root'])
     legacy_origin = urlsplit(normalize_site(base_config['base_url'] + base_config['entry_path']))
     if origin != f'{legacy_origin.scheme}://{legacy_origin.netloc}':
         key = parsed.hostname + (f'-port-{parsed.port}' if parsed.port else '')
@@ -101,6 +102,10 @@ def prepare_site(config, connect=True):
     store.set('scan_progress', dict(status='queued', mode='catalog', phase='正在启动 Edge，读取课程列表',
                                     total=0, completed=0, started=time.time()))
     store.set('authenticated_session', None)
+    store.set('live_settings', {})
+    store.set('live_report', {})
+    store.set('live_auto', {})
+    store.set('live_auto_state', {})
     # A new connection must not inherit the previous worker's error display.
     store.set('workflow', {})
     if not connect:

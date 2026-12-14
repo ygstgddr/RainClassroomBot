@@ -778,8 +778,7 @@ html.desktop-glass {
   .desktop-glass .window-titlebar, .desktop-glass #typing-source { background: Canvas; color: CanvasText; }
   .desktop-glass { --ink: CanvasText; --muted: CanvasText; }
 }
-.browser-page-active .main-content > .hero,
-.browser-page-active .main-content > .metrics { display: none; }
+:is(.browser-page-active, .live-page-active) .main-content > :is(.hero, .metrics) { display: none; }
 #login-browser-host { position: absolute; inset: calc(var(--titlebar-height) + 16px) 18px 18px; z-index: 4; }
 .browser-panel { display: flex; flex-direction: column; gap: 10px; padding: 12px; border-radius: 16px; height: calc(100dvh - var(--titlebar-height) - 94px); min-height: 350px; }
 #login-browser-host .browser-panel { height: 100%; }
@@ -791,6 +790,7 @@ html.desktop-glass {
 .browser-heading { font-size: 13px; }
 .browser-heading strong { white-space: nowrap; }
 .browser-heading .text-button { margin-left: auto; }
+.browser-heading #browser-return-live:not([hidden]) ~ .text-button { margin-left: 5px; }
 .browser-heading span, .browser-status-row { color: var(--muted); font-size: 12px; }
 .assessment-launch { margin-left: 4px; min-height: 30px; padding: 5px 9px; font-size: 12px; }
 .assessment-launch[aria-expanded=true] { border-color: rgba(126,166,217,.5); background: rgba(120,159,207,.16); }

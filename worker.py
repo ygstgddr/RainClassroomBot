@@ -8,6 +8,8 @@ from core.errors import LoginRequired, Interrupted
 from core.logging_setup import make_logger, record
 from core.store import Store
 from core.workflow import Workflow
+from core.live_monitor import LiveMonitor
+from core.live_auto import AutoQuiz
 
 
 TYPING_ACTIVE = frozenset(('selecting', 'ready', 'running', 'paused'))
@@ -133,6 +135,9 @@ async def worker_async(config):
 
     heartbeat = asyncio.create_task(pulse())
     health = asyncio.create_task(probe())
+    monitor = LiveMonitor(store, config)
+    live = asyncio.create_task(monitor.watch(browser))
+    live_auto = asyncio.create_task(AutoQuiz(monitor).watch(browser))
     typing = None
     try:
         store.set('worker_status', '正在启动 Edge')
@@ -148,6 +153,7 @@ async def worker_async(config):
             if browser.embedded and (not browser.cdp_browser.is_connected() or browser.page.is_closed()):
                 raise RuntimeError('内置浏览器连接已断开')
             await typing.drain()
+            await monitor.dispatch(browser.page, typing.active)
             desired = store.get('desired', 'idle')
             if desired not in ('idle', 'paused') and typing.active:
                 # 防御旧 GUI/其它进程直接写 desired：任何学习导航前先取消绑定。
@@ -216,7 +222,9 @@ async def worker_async(config):
             await typing.close()
         heartbeat.cancel()
         health.cancel()
-        await asyncio.gather(heartbeat, health, return_exceptions=True)
+        live_auto.cancel()
+        live.cancel()
+        await asyncio.gather(heartbeat, health, live, live_auto, return_exceptions=True)
         await browser.close()
 
 
