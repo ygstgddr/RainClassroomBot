@@ -91,7 +91,7 @@ class AssessmentPanel:
 
     @property
     def owns_browser(self):
-        return self.operation in ('locate', 'retry') or self.operation == 'agent' and self.agent_uses_browser
+        return self.operation in ('locate', 'retry', 'preview') or self.operation == 'agent' and self.agent_uses_browser
 
     def reset(self, *, clear_chat=False):
         self.scope = object()
@@ -352,7 +352,8 @@ class AssessmentPanel:
         if fill:
             messages.append({'role': 'user', 'content': text})
         else:
-            messages.extend({'role': item['role'], 'content': item['text'][:6000]} for item in self.history)
+            messages.extend({'role': item['role'], 'content': item['text'][:6000]} for item in self.history
+                            if not item.get('local_preview'))
 
         def cancelled():
             return scope is not self.scope or owner.closing
@@ -473,6 +474,36 @@ class AssessmentPanel:
             raise ValueError('请先连接内置浏览器并等待当前任务结束。')
         if name in ('assessment_locate_question', 'assessment_retry_question'):
             return self._review_action(name, payload, owner.embedded_browser)
+        if name == 'assessment_preview':
+            if payload:
+                raise ValueError('读题参数无效。')
+            scope = self.scope
+            self.entry_id = None
+
+            def preview():
+                with owner.embedded_browser.agent_session(lambda: scope is not self.scope or owner.closing) as page:
+                    questions, warnings, _ = page.read_assessment_page()
+                parts = [f'当前页共 {len(questions)} 个答题项', *warnings]
+                material = ''
+                for q in questions:
+                    if q.get('material') and q['material'] != material:
+                        material = q['material']
+                        parts.append(material)
+                    kind = {'single': '单选', 'multiple': '多选', 'text': '填空'}.get(q['kind'], '待核对')
+                    if q.get('response_mode') == 'written':
+                        kind = '主观题'
+                    parts.append(f"第 {q['id']} 项 · {kind}\n{q['stem']}")
+                    parts.extend(f"{opt['id']}）{opt['text']}" for opt in q['options'])
+                    if q['issues']:
+                        parts.append('请核对 · ' + '、'.join(q['issues']))
+                return '\n\n'.join(parts)
+
+            def display(text):
+                self.history = [*[item for item in self.history if not item.get('local_preview')],
+                                {'role': 'assistant', 'local_preview': True, 'text': text}]
+
+            self._start('preview', preview, display)
+            return {'ok': True}
         if name == 'assessment_run_current':
             if set(payload) != {'model', 'effort', 'web_search'}:
                 raise ValueError('填写参数无效。')

@@ -16,6 +16,19 @@ def setup_ui(tmp_path, factory=None):
     return ui, config
 
 
+def test_support_choice_survives_restart_only_when_permanent(tmp_path):
+    ui, config = setup_ui(tmp_path)
+    assert ui.snapshot()['show_support']
+    assert not ui.action('dismiss_support', {'permanent': 'false'})['ok']
+    assert ui.action('dismiss_support', {'permanent': False})['ok']
+    assert not ui.snapshot()['show_support']
+
+    other = WebInterface(ready_store(tmp_path / 'sites' / 'other'), base_config=config, defer_login=True)
+    assert other.snapshot()['show_support']
+    assert other.action('dismiss_support', {'permanent': True})['ok']
+    assert not setup_ui(tmp_path)[0].snapshot()['show_support']
+
+
 def test_cached_account_cannot_start_browser_or_tasks_before_explicit_login(tmp_path):
     created = []
     ui, config = setup_ui(tmp_path, lambda cfg: created.append(cfg))

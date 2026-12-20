@@ -86,14 +86,17 @@ _DOM_SCRIPT = r"""
     return text(stem, 4000, false, blanks);
   };
   const media = el => Boolean(el?.querySelector('img, svg, canvas, math, video, audio'));
-  const questionsSelector = '[data-question-id], fieldset' + (request.exam ? ', .subject-item' : '');
-  const stemsSelector = '[data-question-stem], [data-role="question-stem"], .question-stem, .question-title, legend' +
-    (request.exam ? ', .item-body > h4.exam-font' : '');
+  // The exercise frame uses .subject-item for both the numbered sidebar and the question.
+  const questionsSelector = '[data-question-id], fieldset, .subject-item:not(.J_order):has(.item-body), .question-item:has(.question-stem)';
+  const stemsSelector = '[data-question-stem], [data-role="question-stem"], .question-stem, .question-title, legend, ' +
+    '.item-body .problem-body, .item-body > h4, .item-body > .exam-font';
   const editable = '[contenteditable=true], [contenteditable=""], [contenteditable=plaintext-only]';
   const formSelector = 'input:not([type=hidden]), textarea, select, [role=radio], [role=checkbox], [role=textbox], ' + editable;
   const buttonSelector = 'button, [role=button], input[type=button], input[type=submit], input[type=reset], input[type=image]';
   const actionSelector = buttonSelector + ', a[href]';
-  const label = el => [...(el.labels || [])].find(visible);
+  const label = el => [...(el.labels || [])].find(visible) ||
+    (el.matches('input[type=radio],input[type=checkbox]') &&
+      el.closest('.el-radio,.el-checkbox,.option-item,.choice-item,[role=radio],[role=checkbox]')) || null;
   const shown = el => visible(el) || Boolean(label(el));
   const kindOf = el => {
     if (el.matches(editable) && el.isContentEditable) return 'text';
@@ -169,7 +172,7 @@ _DOM_SCRIPT = r"""
   const sameControls = (left, right) =>
     left.length === right.length && left.every(control => right.includes(control));
   const examRadioComponents = (root, controls) => {
-    if (!request.exam || !root.matches('.subject-item') || controls.length < 2) return null;
+    if (!root.matches('.subject-item') || controls.length < 2) return null;
     const radios = controls.map(el => {
       const wrapper = el.closest('label.el-radio[role=radio]');
       const vm = wrapper?.__vue__;
@@ -205,6 +208,7 @@ _DOM_SCRIPT = r"""
       issues.push('题型或控件尚未适配');
     }
     const unresolved = [...root.querySelectorAll('img, canvas, math, video, audio')].some(node =>
+      !node.closest('.edui-editor, .attachment-upload, .editor-tips') &&
       !(stemNode?.contains(node) && wordHeaderPlaceholder(node)));
     if (unresolved || stemNode?.querySelector('svg')) {
       issues.push('需要核对图片、公式或其他媒体');
@@ -212,14 +216,15 @@ _DOM_SCRIPT = r"""
     const question = {id, kind, stem: slot ? stem + ' 【第 ' + (slot.index + 1) + ' / ' + slot.total + ' 空】' : stem, options, issues};
     if (kind === 'text' && !slot && (controls[0].tagName === 'TEXTAREA' || controls[0].isContentEditable))
       question.response_mode = 'written';
-    if (request.exam && root.matches('.subject-item')) {
-      const passage = [...root.parentElement.children].find(el => el.matches('.dict_description') && visible(el));
+    let passage = null;
+    if (root.matches('.subject-item')) {
+      passage = [...root.parentElement.children].find(el => el.matches('.dict_description') && visible(el));
       if (passage) {
         question.material = text(passage, 12000);
         if (!question.material || media(passage)) issues.push('共享阅读材料需要核对');
       }
     }
-    return {question, controls, root, stemNode, adapted, examRadios, slot,
+    return {question, controls, root, stemNode, adapted, examRadios, slot, passage,
       identity: [groupId(root), stemNode && nodeId(stemNode), controls.map(controlId)]};
   };
 
@@ -264,7 +269,7 @@ _DOM_SCRIPT = r"""
         const stem = [...root.querySelectorAll(stemsSelector)].find(visible);
         if (!stem && !root.hasAttribute('data-question-id')) continue;
         const controls = answerControls(root);
-        if (request.exam && root.matches('.subject-item') && !controls.length) continue;
+        if (root.matches('.subject-item, .question-item') && !controls.length) continue;
         const split = controls.length > 1 && controls.every(el => ['text','textarea'].includes(kindOf(el)));
         const prompt = split ? fillStem(stem, controls) : stemText(stem);
         for (const [index, group] of (split ? controls.map(el => [el]) : [controls]).entries()) {
@@ -276,9 +281,22 @@ _DOM_SCRIPT = r"""
     }
     return {rows, truncated: false};
   };
+  // Keep the raw DOM snapshot for identity checks. Only read rendered text from
+  // marked regions; never capture the browser, surrounding profile or editor.
+  const visual = [];
+  if (request.mode === 'capture') nodeId.regions = new Map();
+  const region = (row, el, field, index = null) => {
+    const marker = '[class*="encrypted-font"]';
+    if (!el || !(el.matches(marker) || el.querySelector(marker))) return;
+    const id = nodeId(el);
+    visual.push({id, question:row.question.id, field, index,
+      suffix:field === 'stem' && row.slot ? ' 【第 ' + (row.slot.index+1) + ' / ' + row.slot.total + ' 空】' : ''});
+    if (request.mode === 'capture' && !el.querySelector('[contenteditable], iframe, input[type=password], input[type=file]'))
+      nodeId.regions.set(id, el);
+  };
   const snapshot = result => ({
     questions: result.rows.map(row => row.question), identities: result.rows.map(row => row.identity),
-    truncated: result.truncated, unreadableFrames, documentStarted: performance.timeOrigin,
+    truncated: result.truncated, unreadableFrames, documentStarted: performance.timeOrigin, visual,
   });
 
   const fileRequirement = new RegExp(request.fileRequirement, 'i');
@@ -294,6 +312,11 @@ _DOM_SCRIPT = r"""
   if (request.mode === 'fill' && Date.now() > request.deadline) return {error: '填写请求已超时，请重新确认。'};
   const current = scan(request.proposals);
   if (!current) return {error: '题页布局已变化或控件分组无效，请重新观察。'};
+  for (const row of current.rows) {
+    region(row, row.stemNode, 'stem');
+    region(row, row.passage, 'material');
+    row.question.options.forEach((_,i) => region(row, label(row.controls[i]), 'options', i));
+  }
   const actual = snapshot(current);
   if (request.mode === 'capture') return actual;
   const canonical = value => {
@@ -604,7 +627,7 @@ def adapt_groups(surface, groups):
     return proposals
 
 
-def normalize_capture(result):
+def normalize_capture(result, visual_text=None):
     """Flag incomplete content instead of asking the model to reconstruct it."""
     if not isinstance(result, dict):
         raise ValueError('题页没有返回可读取的内容，请重试。')
@@ -613,9 +636,20 @@ def normalize_capture(result):
     if not result.get('questions'):
         raise ValueError('没有识别到题目。请打开实际题页，特殊排版需要验证后适配。')
     questions = []
-    for question in result['questions']:
-        stem, options = question['stem'], question['options']
+    for raw in result['questions']:
+        question = {**raw, 'options': [dict(option) for option in raw['options']]}
         issues = list(question['issues'])
+        for region in result.get('visual', []):
+            if region['question'] != question['id']:
+                continue
+            value = (visual_text or {}).get(region['id'], '')
+            if not value:
+                issues.append('本机未能识别题目专用字体，请检查中文 OCR 或手动核对')
+            if region['field'] == 'options':
+                question['options'][region['index']]['text'] = value
+            else:
+                question[region['field']] = value + region['suffix'] if value else ''
+        stem, options = question['stem'], question['options']
         if not stem:
             issues.append('题干缺失')
         if len(stem) > 4000 or any(len(option['text']) > 1000 for option in options):
@@ -629,6 +663,8 @@ def normalize_capture(result):
             issues.append('可读选项不足')
         questions.append({**question, 'issues': list(dict.fromkeys(issues))})
     warnings = []
+    if visual_text:
+        warnings.append('部分题干或选项由本机 OCR 识别，请核对数字、符号和专有名词。')
     if result.get('truncated'):
         warnings.append('只读取当前页面前 80 道可见题。')
     if result.get('unreadableFrames'):

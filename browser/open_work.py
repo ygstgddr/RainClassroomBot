@@ -101,6 +101,8 @@ async def open_chat(page, source, home, cancelled, *, expected=False):
             raise ValueError('检测到多个作业对话，请只打开一份。')
         for frame in frames:
             if urlsplit(frame.url).path.rstrip('/') == landing_path:
+                if not expected and await frame.locator('.container-problem .item-body .problem-body:visible').count():
+                    return None  # Ordinary exercises use the same workspace URL as tutor chats.
                 link = frame.locator('.agent-card .agent-actions').get_by_text(
                     re.compile(r'^(?:去对话|继续作答)$'))
                 if not clicked and await link.count() == 1 and await link.is_visible():

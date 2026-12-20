@@ -29,4 +29,9 @@ def load_document(typing_window=False):
         raise RuntimeError('官方图标资源缺失，请重新解压整个程序包')
     logo_url = 'data:image/png;base64,' + base64.b64encode(logo.read_bytes()).decode('ascii')
     html = html.replace('../assets/yuketang.png', logo_url)
+    support = base.parent / 'assets' / 'support.jpg'
+    image = ''
+    if not typing_window and support.is_file():
+        image = 'data:image/jpeg;base64,' + base64.b64encode(support.read_bytes()).decode('ascii')
+    html = html.replace('../assets/support.jpg', image)
     return html

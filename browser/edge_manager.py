@@ -2,7 +2,8 @@ import asyncio
 from pathlib import Path
 import re
 from urllib.parse import urlsplit
-from playwright.async_api import ElementHandle, async_playwright
+from playwright.async_api import ElementHandle, Error as PageError, async_playwright
+from browser.assessment_page import question_script
 from core.errors import AdaptationRequired, Interrupted, LoginRequired
 from browser.assessment_route import EXAM_ORIGIN, assessment_origin
 from browser.assessment_metadata import landing_details, requires_file
@@ -217,12 +218,15 @@ class EdgeManager:
         raise AdaptationRequired('课程页未找到唯一可见的任务入口；已核对任务 ID 与名称，请检查章节折叠状态或页面变化')
 
     async def open_task(self, task, *, entry_allowed=None):
-        if task.get('open_work') and entry_allowed is not None:
+        # The main site uses the same exercise route for normal homework and tutor chat.
+        exercise = (task.get('kind') == 'homework' and task.get('leaf_type') == 6
+                    and self.config['base_url'].rstrip('/') == 'https://www.yuketang.cn')
+        if (task.get('open_work') or exercise) and entry_allowed is not None:
             if not entry_allowed():
                 raise Interrupted()
             cid, leaf = str(task['classroom_id']), str(task['leaf_id'])
             if not re.fullmatch(r'[0-9]+', cid) or not re.fullmatch(r'[0-9]+', leaf):
-                raise AdaptationRequired('开放型作业的课程或任务编号无效')
+                raise AdaptationRequired('作业的课程或任务编号无效')
             await self.page.goto(f"{self.config['base_url']}/ai-workspace/lms-graph/{cid}/exercise/{leaf}",
                                  wait_until='domcontentloaded')
             return self.page
@@ -269,21 +273,34 @@ class EdgeManager:
             return await open_chat(self.page, self.page.url, self.config['base_url'],
                                    lambda: not allowed(), expected=True) is not None
         course_path = urlsplit(course_url).path
-        start_name = re.compile(r'^\s*(?:(?:我已阅读并)?同意并?|确认)?(?:开始|进入|继续)(?:考试|测验|答题|作答|练习)\s*$')
+        start_name = re.compile(r'^\s*(?:(?:我已阅读并)?同意并?|确认)?(?:开始|进入|继续)(?:考试|测验|答题|作答|练习|作业)\s*$')
         deadline = asyncio.get_running_loop().time() + 20
         clicked = set()
         exam_id = None
         self.assessment_details = {}
         while allowed() and asyncio.get_running_loop().time() < deadline:
             starts = []
-            at_course = urlsplit(self.page.url).path in (course_path, f"/v2/web/studentLog/{task.get('classroom_id', '')}")
+            path = urlsplit(self.page.url).path
+            workspace = re.fullmatch(r'/ai-workspace/lms-graph/(\d+)/(exercise|quiz)/(\d+)/?', path)
+            if workspace and (workspace[1], workspace[3]) != (str(task.get('classroom_id')), str(task.get('leaf_id'))):
+                raise AdaptationRequired('网页打开了其他任务，已停止。请重新选择。')
+            at_course = not workspace and path in (course_path, f"/v2/web/studentLog/{task.get('classroom_id', '')}")
             top_origin = assessment_origin(self.page.url, self.config['base_url'])
             if top_origin is None:
                 await asyncio.sleep(.2)
                 continue
             if top_origin == EXAM_ORIGIN and exam_id and urlsplit(self.page.url).path.rstrip('/').split('/')[-1] != exam_id:
                 return False
-            for frame in self.page.frames:
+            if workspace and workspace[2] == 'exercise':
+                expected = f'/v2/web/iframe-exercise/{workspace[1]}/{workspace[3]}'
+                frames = [f for f in self.page.frames if urlsplit(f.url).path.rstrip('/') == expected
+                          and assessment_origin(f.url, self.config['base_url']) == top_origin]
+                if len(frames) != 1:
+                    await asyncio.sleep(.2)
+                    continue
+            else:
+                frames = self.page.frames
+            for frame in frames:
                 if assessment_origin(frame.url, self.config['base_url']) != top_origin:
                     continue
                 current = frame
@@ -299,7 +316,7 @@ class EdgeManager:
                     exam_id = route[2]
                 if top_origin == EXAM_ORIGIN and not has_title and not clicked:
                     continue
-                questions = surface.locator('[data-question-id], fieldset, .subject-item')
+                questions = surface.locator('[data-question-id], fieldset, .subject-item:not(.J_order), .question-item')
                 if await surface.locator('input[type=file][required]').count():
                     self.assessment_details['requires_file'] = True
                     return False
@@ -320,10 +337,24 @@ class EdgeManager:
                     if await controls.count():
                         ready = True
                 if ready:
-                    return True
+                    # A toolbar or an empty UEditor iframe can appear before the
+                    # question. Wait for the same reader the Agent will actually use.
+                    try:
+                        snapshot = await self.page.evaluate(question_script(top_origin, '_rain_entry_reader'))
+                    except PageError:
+                        if self.page.is_closed():
+                            return False
+                        break
+                    if snapshot.get('error'):
+                        raise AdaptationRequired(snapshot['error'])
+                    if any(q['kind'] and q['stem'] for q in snapshot.get('questions', [])):
+                        return True
+                    continue
                 in_exam_flow = clicked and top_origin == EXAM_ORIGIN and exam_id
                 if not has_title and not in_exam_flow:
                     continue
+                if await surface.locator('.btn-quiz.gray .tip').filter(has_text='试卷不可查看').count():
+                    raise AdaptationRequired('老师设置了试卷不可查看，当前仅能查看任务信息。')
                 body = await surface.locator('body').inner_text() if surface is frame else await surface.first.inner_text()
                 self.assessment_details.update(landing_details(body))
                 if window_reason(None, {'deadline': self.assessment_details.get('task_deadline')}):
@@ -342,10 +373,11 @@ class EdgeManager:
                         if await agrees.count() == 1 and allowed() and not await agrees.is_checked():
                             await agrees.check(timeout=2000)
                 candidates = surface.get_by_role('button', name=start_name).or_(
-                    surface.locator('.btn-quiz .linkkk, a').filter(has_text=start_name))
+                    surface.locator('.btn-quiz:not(.gray) .linkkk, .rain-btn, a').filter(has_text=start_name))
                 for button in await candidates.all():
                     key = (frame.url, (await button.inner_text()).strip())
-                    if key not in clicked and await button.is_visible() and await button.is_enabled():
+                    if (key not in clicked and await button.is_visible() and await button.is_enabled()
+                            and not await button.evaluate("el => !!el.closest('.gray, .disabled, .is-disabled, [aria-disabled=true]')")):
                         starts.append((button, key))
             if len(starts) == 1 and allowed():
                 button, key = starts[0]

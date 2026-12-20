@@ -2,7 +2,7 @@
 
 面向 Windows 的雨课堂桌面工作台。在同一窗口登录、选择课程、扫描待办，顺序处理已适配的视频、图文和 PPT，并以服务器记录确认完成。
 
-**当前版本 v0.8.12** · Windows 10/11 x64 · 需要 Microsoft Edge 和 WebView2 Runtime
+**当前版本 v0.8.13** · Windows 10/11 x64 · 需要 Microsoft Edge 和 WebView2 Runtime
 
 [下载 Windows 版](https://github.com/ygstgddr/RainClassroomBot/releases/latest) · [更新记录](CHANGELOG.md) · [验证范围](VALIDATION.md) · [开发与打包](docs/DEVELOPMENT.md) · [问题反馈](https://github.com/ygstgddr/RainClassroomBot/issues)
 
@@ -11,17 +11,17 @@
 ## 安装与升级
 
 1. 确认电脑已安装 Microsoft Edge 和 Evergreen WebView2 Runtime。缺少后者时可[下载安装](https://developer.microsoft.com/en-us/microsoft-edge/webview2/consumer/)。
-2. 在[发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest)下载 `RainClassroomBot-0.8.12-Windows-x64-Setup.exe`。安装包包含 Python 和程序依赖，按向导安装到当前用户目录即可。
+2. 在[发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest)下载 `RainClassroomBot-0.8.13-Windows-x64-Setup.exe`。安装包包含 Python 和程序依赖，按向导安装到当前用户目录即可。
 3. 从开始菜单打开「雨课堂学习工作台」。默认路径为 `%LOCALAPPDATA%\Programs\RainClassroomBot`。
 
 已有版本先正常退出。使用安装器时选择原 `RainClassroomBot.exe` 所在目录，即可沿用配置、登录和任务数据。手动更新旧便携版时，将新版 `RainClassroomBot.exe`、整个 `_internal/`、`VERSION.txt` 和说明文档一起替换，并保留运行数据目录。升级后可在「我的课程」刷新并重新扫描，补齐旧记录中的任务起止时间。
 
 软件内可从「站点与设置 → 软件更新」检查正式版、查看说明并下载。待任务和打字都停止后，选择「安装并退出」。安装向导使用当前程序目录，卸载后也会保留配置和学习数据。见[安装、覆盖升级与卸载](docs/INSTALLER.md)。
 
-下载后可用 PowerShell 核对发布页的 `SHA256SUMS-0.8.12.txt`。
+下载后可用 PowerShell 核对发布页的 `SHA256SUMS-0.8.13.txt`。
 
 ```powershell
-Get-FileHash .\RainClassroomBot-0.8.12-Windows-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\RainClassroomBot-0.8.13-Windows-x64-Setup.exe -Algorithm SHA256
 ```
 
 ## 学习任务
@@ -41,6 +41,37 @@ Get-FileHash .\RainClassroomBot-0.8.12-Windows-x64-Setup.exe -Algorithm SHA256
 | 作业、测验 | 可在网站手动处理。部分题页可使用实验性答题工作台 |
 
 任务标记为「完成」须取得服务器记录。页面结束后仍在核验的任务会显示待确认。进度缺失或页面结构未知时可能显示「需适配」，达到重试或确认时限后显示「失败」。未开放的作业会暂时隐藏，课程或任务到期时会从待执行范围移除。正在执行的任务若到达截止时间，工作台会记录跳过原因并继续下一项。
+
+## 实时课堂（开发版）
+
+1. 登录后打开左侧「实时课堂」，点击「开启监测」。建议先开启监测再进入课堂，便于收到完整的翻页和随堂练习事件。已有课堂会直接列出，之后新开的课堂可触发桌面提醒。声音可以单独开启。
+2. 在课堂列表核对课程和班级。若有任务正在控制浏览器，先暂停任务。点击「打开课堂」查看授课页面，点击「返回实时课堂」作答、查看课件和记录。
+3. 点击缩略图回看，点击「跟随教师」恢复同步。可将单页导出为 JPG、PDF，或按页码合并已同步页为 PDF。文件保存在 `%USERPROFILE%\Downloads\雨课堂课件`。停止监测前请先保存需要的页面。
+4. 可选用「AI 课堂笔记」。在答题工作台设置中保存 DeepSeek 密钥后，点击生成笔记或发送提问。图片页会尝试用 Windows 已安装的语言包在本机识别。只发送所选课件文字摘录、相关课堂活动及问题，图片不会上传。识别出的数字、公式需对照原图复核。
+
+### 后台运行与随堂答题
+
+**自动模式（默认关闭）**
+
+1. 首次使用时，在答题工作台设置中保存 DeepSeek API 密钥。
+2. 在「实时课堂」点击「开启监测」，选择课程并点击「打开课堂」。进入授课页面后，点击「返回实时课堂」，保持学习浏览器停在这节课。
+3. 在「随堂答题」核对课程名，打开「自动答题并提交」。仅对这节课生效。工作台会把课程名、题干、选项或输入框提示，以及必要的课件识别文字发给 DeepSeek Flash。**会产生 API 用量，模型可能答错，核对填写结果后会直接提交。**
+4. 点击「后台运行」隐藏到 Windows 系统托盘。双击托盘图标恢复窗口，右键可停止自动答题或退出工作台。后台运行也可单独使用。右上角关闭按钮仍会退出程序。切换课堂、停止监测、关闭或重启程序后需重新开启自动答题。
+5. 展开「本节答题记录」查看最近 30 条结果。课堂网页显示成功提示，或补交时课堂接口返回成功，才记为成功。若提示未见回执，请到课堂核对，程序不会自动重交。
+
+**延时提交**　仅在课堂网页仍开放提交或补交时使用。网页拒收或未显示成功回执时，请在课堂内核对。
+
+**识别题目**　进入普通作业后，打开答题工作台，点击「识别题目」即可在本机预览、复制题目。专用字体使用 Windows OCR，请核对数字、公式和专有名词。仅预览不会调用 DeepSeek，也不会填写或提交。
+
+**支持范围**　当前课堂中可识别的单选、多选、普通填空和简答框。收到发题事件后会尝试展开唯一的随堂题入口。多个题目同时出现、已手动填写、需上传文件或无法确认答案时请直接在课堂中操作。自动模式不处理课后作业和考试。已用本地测试页验证，真实页面的控件及回执样式可能不同。
+
+**手动模式**　关闭自动答题，在学习浏览器展开当前题目，返回「实时课堂 → 随堂答题 → 读取当前题」。输入或选择答案，点击「核对答案」再点「确认提交」。手动作答不调用 DeepSeek。
+
+**同步范围**　开启后约每 15 秒检查一次当前站点的开课列表。进入课堂后，工作台监听学习浏览器收到的事件，暂存网页已经显示且能确认页码的课件图像。未显示、快速跳过或无法识别的页可能缺失。缓存上限为 150 页或 64 MiB，达到上限时移除最早的页面。整套导出和笔记针对当前课件。关闭监测会清空本轮临时记录。
+
+**实现与来源**　参考 [AneryCoft/course_helper](https://github.com/AneryCoft/course_helper/tree/fe7372d54a71bb48e66944b72467675d762ac92d) 的开课发现和课堂时间线设计，使用本项目现有的 Python、WebView2 和桌面桥接重新实现。`browser/live_classroom.py` 处理课堂事件和课件页，`core/live_monitor.py` 管理监测周期和账号隔离，`gui/live_panel.py` 负责界面操作、提醒与导出，`gui/live_notes.py` 和 `gui/live_ocr.py` 处理笔记及本地文字识别。
+
+后台模式由 `gui/background.py` 管理托盘，`core/live_auto.py` 负责本节课的自动答题与记录，`browser/live_interaction.py` 负责识别网页控件、核对并提交。
 
 ## 答题工作台（实验性）
 

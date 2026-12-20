@@ -3,7 +3,7 @@ import asyncio
 import hashlib
 import time
 
-from core.errors import LoginRequired
+from core.errors import AdaptationRequired, LoginRequired, RetryableError
 from core.courses import window_reason, timestamp
 
 
@@ -121,12 +121,27 @@ async def open_assessment(adapter, browser, store):
         if not all(value.isascii() and value.isdecimal() for value in (classroom_id, leaf_id)):
             return resume
         tasks = await adapter.scan_course({'classroom_id': classroom_id, 'name': ''}, assessments_only=True)
-        matches = [item for item in tasks if item['leaf_id'] == leaf_id
-                   and not window_reason(getattr(adapter, 'course_dates', {}).get(classroom_id), item)]
-        if len(matches) != 1 or matches[0]['state'] in ('locked', 'completed') or not allowed():
-            result['message'] = '任务状态已变化，请重新扫描。'
+        matches = [item for item in tasks if str(item['leaf_id']) == leaf_id]
+        if not allowed():
+            return resume
+        if len(matches) != 1:
+            result['message'] = '课程目录中没有唯一匹配的任务，请重新扫描。'
             return resume
         task = matches[0]
+        reason = window_reason(getattr(adapter, 'course_dates', {}).get(classroom_id), task)
+        if task['state'] in ('locked', 'completed') or reason:
+            inventory = store.get('assessment_inventory', {})
+            if inventory.get('account') == account['id']:
+                for item in inventory.get('tasks', []):
+                    if item['id'] == request['task_id']:
+                        item['state'] = task['state']
+                        if reason:
+                            item['state'] = 'locked'
+                store.set('assessment_inventory', inventory)
+            result['message'] = (f'{reason}，已从待办移除。' if reason else
+                '该任务已完成，已从待办移除。可在课程页查看老师开放的试卷。'
+                if task['state'] == 'completed' else '该任务尚未解锁，已从待办移除。')
+            return resume
         if task.get('requires_file'):
             result['message'] = '此任务需要提交文件，请手动完成。'
             return resume
@@ -153,9 +168,13 @@ async def open_assessment(adapter, browser, store):
         elif started:
             result = {'phase': 'opened', 'document': document_digest(), 'message': '已进入答题，正在读取题页。'}
         else:
-            result = {'phase': 'awaiting_start', 'message': '尚未检测到可读题目。若网页要求额外验证，请处理后点「读取当前题页」。'}
+            result = {'phase': 'awaiting_start', 'message': '尚未检测到可读题目。请核对网页提示，进入题页后点「填写当前题页」。'}
     except LoginRequired:
-        result['message'] = '登录状态已变化，请先在浏览器重新登录。'
+        result['message'] = '请在内置浏览器完成登录或网页验证，再重新选择任务。'
+    except RetryableError:
+        result['message'] = '读取课程时网络连接失败，请稍后重试。'
+    except AdaptationRequired as exc:
+        result['message'] = str(exc)[:200]
     except Exception:
         pass
     finally:

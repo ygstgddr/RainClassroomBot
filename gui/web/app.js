@@ -5,7 +5,9 @@
   'use strict';
   const $ = (id) => document.getElementById(id);
   const typingWindow = document.documentElement.classList.contains('typing-window');
-  const pageNames = { courses: '我的课程', tasks: '任务队列', activity: '运行记录', browser: '浏览器', tools: '其他功能' };
+  const supportDialog = $('support-dialog');
+  let supportShown = false;
+  const pageNames = { courses: '我的课程', live: '实时课堂', tasks: '任务队列', activity: '运行记录', browser: '浏览器', tools: '其他功能' };
   const stateNames = { pending: '等待处理', running: '进行中', completed: '服务器已确认', manual: '人工处理', locked: '尚未开放', needs_adapter: '待适配', failed: '需要重试' };
   const typeNames = { video: '视频观看', article: '图文阅读', slides: 'PPT / 课件', homework: '作业提交', exam: '测试 / 考试', quiz: '测验', manual: '其他任务' };
   const ui = { page: 'courses', courseFilter: 'all', courseSearch: '', taskSearch: '', taskType: 'all', unfinishedOnly: true, activityTab: 'logs', pending: false, windowPending: false, connected: false, snapshot: null, modalReturnFocus: null, navigationToken: 0, confirmedTarget: '', typingTarget: '', typingSpeedDirty: false };
@@ -19,6 +21,14 @@
   const taskUnfinished = (t) => t.status !== 'completed';
   const queueTasks = (s) => s.tasks.filter(t => !taskHidden(t));
   const fingerprints = { courses: '', tasks: '', activity: '', history: '', assessment: '', chat: '', review: '' };
+  const liveView = { key: '', following: true, selected: 0, images: new Map(), fromClassroom: false, settingDraft: null, exportStatus: '' };
+  let liveCountdownTimer;
+  const liveEvents = new Map([
+    ['attendance', ['签到提示', 'user']],
+    ['start', ['开课', 'live']], ['pick', ['点名', 'user']], ['question', ['随堂练习', 'file']],
+    ['notice', ['公告', 'bell']], ['slide', ['课件', 'slides']], ['end', ['下课', 'stop']],
+  ]);
+  const liveEventTime = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
   let assessmentTab = 'chat', assessmentKeySettings = false;
   let assessmentFeedback = '';
   let activeReviewId = '';
@@ -89,6 +99,454 @@
     if (!snapshot.separate_typing) renderTools();
     renderWindowFrame();
     syncDisabled();
+    if (snapshot.show_support && !supportShown) {
+      supportShown = true;
+      const image = $('support-image').querySelector('img');
+      if (image.dataset.src) {
+        image.onerror = () => supportDialog.close();
+        image.src = image.dataset.src;
+        supportDialog.showModal();
+      }
+    }
+  }
+
+  async function dismissSupport(permanent) {
+    if (supportDialog.getAttribute('aria-busy') === 'true') return;
+    supportDialog.setAttribute('aria-busy', 'true');
+    $('support-error').hidden = true;
+    try {
+      const reply = await window.pywebview.api.action('dismiss_support', {permanent});
+      if (!reply?.ok && permanent) throw new Error(reply?.message || '无法保存偏好，请重试。');
+      supportDialog.close();
+    } catch (error) {
+      if (!permanent) supportDialog.close();
+      else {
+        setText('support-error', error.message || '无法保存偏好，请重试或选择“下次再说”。');
+        $('support-error').hidden = false;
+      }
+    } finally {
+      supportDialog.removeAttribute('aria-busy');
+    }
+  }
+
+  $('support-done').addEventListener('click', () => dismissSupport(true));
+  $('support-later').addEventListener('click', () => dismissSupport(false));
+  supportDialog.addEventListener('cancel', event => {
+    event.preventDefault();
+    dismissSupport(false);
+  });
+  $('support-image').addEventListener('click', event => {
+    const button = event.currentTarget;
+    const zoom = button.getAttribute('aria-pressed') !== 'true';
+    button.setAttribute('aria-pressed', String(zoom));
+    button.title = zoom ? '点击查看完整图片' : '点击放大赞赏码';
+  });
+
+  function liveLessons(live) { return Array.isArray(live.lessons) ? live.lessons : []; }
+  function liveSlides(live) { return Array.isArray(live.slides) ? live.slides : []; }
+  function liveTimestamp(value) {
+    const seconds = Number(value);
+    if (!(seconds > 0)) return null;
+    const date = new Date(seconds * 1000);
+    return Number.isFinite(date.getTime()) ? date : null;
+  }
+
+  let quiz = null, quizKey = '', autoDraft = null;
+
+  function resetQuiz(message) {
+    quiz = null;
+    $('live-stem').hidden = $('live-confirm').hidden = $('live-edit').hidden = true;
+    $('live-fields').replaceChildren();
+    setText('live-stem', '');
+    setText('live-read', '读取当前题');
+    setText('live-quiz-status', message);
+  }
+
+  function syncQuiz(live, busy) {
+    const auto = live.auto || {}, on = Boolean(auto.enabled);
+    const key = fingerprint([liveView.key, live.question_id || '', on]);
+    if (quizKey !== key) {
+      quizKey = key;
+      resetQuiz('打开课堂并展开题目后，读取题干与选项。');
+    }
+    $('live-quiz').hidden = !live.enabled;
+    $('live-auto').checked = autoDraft ?? on;
+    $('live-auto').disabled = busy || (!on && !live.open_lesson);
+    setText('live-auto-course', live.open_lesson ? (live.title || '当前课堂') : '请先在学习浏览器打开课堂');
+    $('live-read').hidden = $('live-quiz-status').hidden = on;
+    $('live-auto-status').hidden = !on;
+    setText('live-auto-status', auto.message || '准备监听随堂题…');
+    const history = auto.history || [], list = $('live-auto-list');
+    $('live-receipts').hidden = !history.length;
+    const digest = fingerprint(history);
+    if (list._renderKey !== digest) {
+      list.replaceChildren(...history.map(entry => {
+        const row = make('li');
+        const time = entry.time ? liveEventTime.format(new Date(entry.time * 1000)) + ' · ' : '';
+        row.append(make('strong','',entry.title), make('p','',time + entry.message));
+        return row;
+      }));
+      list._renderKey = digest;
+    }
+    $('live-read').disabled = busy || !live.scope;
+    $('live-confirm').disabled = busy;
+    $('live-edit').disabled = busy;
+  }
+
+  function quizLate() {
+    const deadline = liveTimestamp(ui.snapshot?.live?.deadline);
+    return quiz?.mode === 'late' || (deadline && deadline.getTime() <= Date.now());
+  }
+
+  function reviewQuiz(reviewing) {
+    const nodes = [...$('live-fields').querySelectorAll('input,textarea')];
+    const answers = quiz.type === 'text' ? nodes.map(node => node.value) :
+        nodes.flatMap((node,i) => node.checked ? [i] : []);
+    if (reviewing && (!answers.length || answers.some(x => typeof x==='string' && !x.trim()))) {
+      setText('live-quiz-status', '请先完成作答。'); return;
+    }
+    quiz.answers = reviewing ? answers : null;
+    nodes.forEach(node => {node.disabled = reviewing;});
+    $('live-edit').hidden = !reviewing;
+    setText('live-confirm', reviewing ? (quizLate() ? '确认延时提交' : '确认提交') : '核对答案');
+    setText('live-quiz-status', reviewing ? '请核对答案，确认后将通过课堂网页提交。' : '本次答案只保留在当前窗口。');
+  }
+
+  async function readQuiz() {
+    const key = quizKey;
+    resetQuiz('正在读取课堂题目…');
+    const result = await sendAction('live_question', {scope:ui.snapshot.live.scope});
+    if (key !== quizKey) return;
+    if (!result?.question) {
+      resetQuiz(result?.message || '没有识别到题目，请打开课堂检查。'); return;
+    }
+    quiz = result.question;
+    const kind = {single:'单选', multiple:'多选', text:'文字作答'}[quiz.type];
+    setText('live-stem', kind + ' · ' + (quiz.title || '请对照当前课件作答'));
+    $('live-stem').hidden = $('live-confirm').hidden = false;
+    setText('live-read', '重新读取');
+    quiz.labels.forEach((label,i) => {
+      if (quiz.type === 'text') {
+        const box = make('textarea');
+        box.maxLength = 4000;
+        box.placeholder = label || '答案 ' + (i+1);
+        box.setAttribute('aria-label', box.placeholder);
+        $('live-fields').append(box);
+      } else {
+        const row = make('label'), option = make('input');
+        option.name = 'live-choice';
+        option.type = quiz.type === 'single' ? 'radio' : 'checkbox';
+        row.append(option,make('span','',label));
+        $('live-fields').append(row);
+      }
+    });
+    reviewQuiz(false);
+  }
+
+  async function submitQuiz() {
+    if (!quiz || ui.pending) return;
+    if (!quiz.answers) return reviewQuiz(true);
+    const current = quiz;
+    setText('live-quiz-status', '正在核对网页并等待回执…');
+    const result = await sendAction('live_submit', {scope:ui.snapshot.live.scope, token:current.token,
+      answers:current.answers, confirmed:true});
+    if (quiz === current) resetQuiz(result?.message || '未收到回执，请核对官方课堂。');
+  }
+
+  function renderLive() {
+    const s = ui.snapshot, live = s?.live || {}, ai = live.ai || {};
+    const enabled = Boolean(live.enabled), lessons = liveLessons(live);
+    const liveNav = document.querySelector('.navigation [data-page="live"]');
+    liveNav.hidden = !s?.live;
+    $('nav-live-indicator').hidden = !enabled;
+    if (enabled) liveNav.setAttribute('aria-description', '课堂监测已开启');
+    else liveNav.removeAttribute('aria-description');
+    $('browser-return-live').hidden = ui.page !== 'browser' || !liveView.fromClassroom || !s?.live || loginGate();
+    const key = fingerprint([s?.site?.url, s?.account?.name, live.scope]);
+    if (liveView.key !== key) {
+      resetQuiz('');
+      liveView.key = key;
+      liveView.following = true;
+      liveView.selected = 0;
+      liveView.images.clear();
+      liveView.exportStatus = '';
+      $('live-slide-image').removeAttribute('src');
+      $('live-thumbnails').replaceChildren();
+      $('live-thumbnails')._renderKey = '';
+      $('live-thumbnails')._activeThumb = null;
+      $('live-question').value = '';
+      $('live-ai-scope').value = 'current';
+      if ($('live-zoom-dialog').open) $('live-zoom-dialog').close();
+    }
+    if (ui.page !== 'live') return;
+    const busy = ui.pending || !s?.live || loginGate();
+    syncQuiz(live, busy);
+    const monitor = $('live-monitor');
+    const notify = $('live-notify'), sound = $('live-sound');
+    monitor.disabled = notify.disabled = busy || live.available === false;
+    const settings = liveView.settingDraft || live;
+    notify.checked = Boolean(settings.notify);
+    sound.checked = Boolean(settings.sound);
+    sound.disabled = notify.disabled || !notify.checked;
+    monitor.setAttribute('aria-checked', String(Boolean(settings.enabled)));
+    monitor.classList.toggle('is-monitoring', Boolean(settings.enabled));
+    monitor.querySelector('use').setAttribute('href', settings.enabled ? '#i-stop' : '#i-play');
+    setText('live-monitor-label', settings.enabled ? '停止监测' : '开启监测');
+    setText('live-status', live.message || (live.available === false ? '请先连接学习浏览器。' : enabled ? '正在等待学习浏览器中的课堂' : '开启后接收课件与课堂动态。'));
+    $('live-open-browser').disabled = busy || !s?.browser?.enabled;
+    renderLiveLessons(lessons, busy, enabled);
+    const slides = liveSlides(live);
+    renderLiveSlides(live, slides, busy);
+    const events = Array.isArray(live.events) ? live.events : [];
+    renderLiveEvents(events);
+    renderLiveCountdown();
+    const context = Boolean(slides.length || events.length), aiBusy = Boolean(ai.busy);
+    const canAsk = Boolean(live.scope && context && ai.available !== false && ai.has_key !== false);
+    const questionScope = $('live-ai-scope');
+    if (questionScope.options[0].disabled && liveView.selected) questionScope.value = 'current';
+    questionScope.options[0].disabled = !liveView.selected;
+    if (!liveView.selected) questionScope.value = 'all';
+    for (const id of ['live-question', 'live-ai-scope', 'live-ask', 'live-notes']) $(id).disabled = busy || aiBusy || !canAsk;
+    $('live-ai-answer').hidden = !ai.answer;
+    setText('live-ai-answer', ai.answer);
+    const aiHint = aiBusy ? '正在整理课堂内容…' : ai.error || (ai.has_key === false ? '请先在学习浏览器的 AI 密钥设置中保存密钥。' : !context ? '同步课堂内容后可以生成笔记或提问。' : '');
+    $('live-ai-hint').hidden = !aiHint;
+    $('live-ai-hint').classList.toggle('is-error', Boolean(ai.error) && !aiBusy);
+    setText('live-ai-hint', aiHint);
+  }
+
+  function renderLiveLessons(lessons, busy, enabled) {
+    const list = $('live-lessons'), key = fingerprint(lessons);
+    list.hidden = !lessons.length;
+    $('live-lessons-empty').hidden = !list.hidden;
+    setText('live-lessons-empty-title', enabled ? '尚未同步到课堂' : '课堂监测已关闭');
+    setText('live-lessons-empty-text', enabled ? '在学习浏览器进入雨课堂后，这里会显示已同步的课堂。' : '开启监测后，在学习浏览器中打开课堂页面。');
+    if (list._renderKey !== key) {
+      const fragment = document.createDocumentFragment();
+      for (const lesson of lessons) {
+        const row = make('li', 'live-lesson');
+        const glyph = make('span', 'live-lesson-icon');
+        glyph.append(icon('video'));
+        const label = make('div', 'live-lesson-copy');
+        label.append(make('strong', '', lesson.name || '课堂'));
+        if (lesson.class_name) label.append(make('small', '', lesson.class_name));
+        const open = actionButton(lesson.can_open ? '打开课堂' : '去学习浏览器', lesson.can_open ? 'live_open' : 'live_open_browser', 'arrow');
+        open.dataset.id = asText(lesson.id);
+        open.setAttribute('aria-label', `${lesson.can_open ? '打开课堂' : '在学习浏览器中查看'} ${lesson.name || ''}`.trim());
+        row.append(glyph, label, open);
+        fragment.append(row);
+      }
+      list.replaceChildren(fragment);
+      list._renderKey = key;
+    }
+    list.querySelectorAll('button').forEach(button => { button.disabled = busy || !ui.snapshot?.browser?.enabled; });
+  }
+
+  function renderLiveEvents(events) {
+    const list = $('live-events'), key = fingerprint(events);
+    $('live-timeline-empty').hidden = Boolean(events.length);
+    list.hidden = !events.length;
+    if (list._renderKey === key) return;
+    const rows = events.map(event => {
+      const [label, symbol] = liveEvents.get(event.kind) || ['课堂动态', 'activity'];
+      const item = make('li', 'live-event');
+      const marker = make('span', 'live-event-icon');
+      marker.dataset.kind = event.kind;
+      marker.append(icon(symbol));
+      const copy = make('div', 'live-event-copy');
+      copy.append(make('strong', '', event.title || label));
+      const date = liveTimestamp(event.time);
+      if (date) {
+        const time = make('time', '', liveEventTime.format(date));
+        time.dateTime = date.toISOString();
+        copy.append(time);
+      }
+      item.append(marker, copy);
+      return item;
+    });
+    list.replaceChildren(...rows);
+    list._renderKey = key;
+  }
+
+  function renderLiveCountdown() {
+    clearTimeout(liveCountdownTimer);
+    if (ui.page !== 'live') return;
+    const date = liveTimestamp(ui.snapshot?.live?.deadline);
+    if (quiz?.answers) setText('live-confirm', quizLate() ? '确认延时提交' : '确认提交');
+    $('live-countdown').hidden = !date;
+    if (!date) return;
+    const seconds = Math.max(0, Math.ceil((date.getTime() - Date.now()) / 1000));
+    $('live-countdown').classList.toggle('is-urgent', seconds > 0 && seconds <= 30);
+    setText('live-countdown-title', seconds ? '随堂练习倒计时' : '倒计时结束 · 补交以课堂页面为准');
+    $('live-countdown-time').dateTime = date.toISOString();
+    setText('live-countdown-time', `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`);
+    if (seconds > 0 && !document.hidden) liveCountdownTimer = setTimeout(renderLiveCountdown, Math.max(25, (date.getTime() - Date.now()) % 1000 + 10));
+  }
+
+  function renderLiveSlides(live, slides, busy) {
+    const teacherPage = Number(live.current);
+    const followingPage = slides.find(slide => slide.index === teacherPage);
+    if (liveView.following || !slides.some(slide => slide.index === liveView.selected)) {
+      liveView.selected = (followingPage || slides.at(-1))?.index || 0;
+    }
+    const position = slides.findIndex(slide => slide.index === liveView.selected);
+    const selected = slides[position];
+    $('live-slide-empty').hidden = Boolean(selected);
+    $('live-slide-gallery').hidden = !selected;
+    $('live-follow').disabled = !slides.length;
+    $('live-follow').setAttribute('aria-pressed', String(liveView.following));
+    const previewText = asText(selected?.text).trim();
+    $('live-slide-text').hidden = !previewText;
+    setText('live-slide-text', previewText);
+    setText('live-deck-title', live.title || '');
+    if (!selected) { $('live-slide-image').removeAttribute('src'); renderLiveThumbnails(slides); return; }
+    $('live-slide-prev').disabled = position <= 0;
+    $('live-slide-next').disabled = position >= slides.length - 1;
+    setText('live-slide-position', `${selected.index} / ${slides.at(-1).index}`);
+    const exportDisabled = busy || !live.scope;
+    $('live-save-image').disabled = $('live-save-page').disabled = $('live-save-all').disabled = exportDisabled;
+    $('live-export-status').hidden = !liveView.exportStatus;
+    setText('live-export-status', liveView.exportStatus);
+
+    const image = liveView.images.get(selected.index);
+    const img = $('live-slide-image');
+    img.hidden = !image?.src;
+    if (image?.src) {
+      if (img.getAttribute('src') !== image.src) img.src = image.src;
+      img.alt = `第 ${selected.index} 页课件`;
+    } else {
+      img.removeAttribute('src');
+      img.alt = '';
+    }
+    $('live-slide-zoom').disabled = !image?.src;
+    $('live-slide-preview-message').hidden = Boolean(image?.src);
+    $('live-slide-stage').setAttribute('aria-busy', String(Boolean(image?.loading)));
+    $('live-image-retry').hidden = !image?.error || !hasAPI();
+    setText('live-image-status', image?.error || (hasAPI() && live.scope ? '正在读取课件预览…' : '当前没有可用的课件图片。'));
+    renderLiveThumbnails(slides);
+    if (!image && live.scope && hasAPI()) requestLiveImage(live.scope, selected.index);
+  }
+
+  function renderLiveThumbnails(slides) {
+    const list = $('live-thumbnails'), key = fingerprint(slides.map(slide => slide.index));
+    if (list._renderKey !== key) {
+      const activePage = document.activeElement?.dataset?.liveIndex;
+      const items = slides.map(slide => {
+        const row = make('li');
+        const button = make('button', 'live-thumb');
+        button.type = 'button';
+        button.dataset.action = 'live_page';
+        button.dataset.liveIndex = String(slide.index);
+        const tile = make('span', 'live-thumb-preview');
+        const img = make('img');
+        img.alt = '';
+        img.hidden = true;
+        tile.append(icon('slides'), img);
+        button.append(tile, make('span', '', slide.index));
+        button.setAttribute('aria-label', `查看第 ${slide.index} 页`);
+        row.append(button);
+        return row;
+      });
+      list.replaceChildren(...items);
+      list._renderKey = key;
+      if (activePage) Array.from(list.querySelectorAll('button')).find(button => button.dataset.liveIndex === activePage)?.focus({ preventScroll: true });
+    }
+    let activeThumb;
+    list.querySelectorAll('button').forEach(button => {
+      const index = Number(button.dataset.liveIndex), active = liveView.selected === index;
+      button.setAttribute('aria-current', String(active));
+      if (active) activeThumb = button;
+      const img = button.querySelector('img'), src = liveView.images.get(index)?.src;
+      img.hidden = !src;
+      if (src && img.getAttribute('src') !== src) img.src = src;
+      else if (!src) img.removeAttribute('src');
+    });
+    if (activeThumb && list.clientWidth && list._activeThumb !== activeThumb) {
+      const thumb = activeThumb.getBoundingClientRect(), strip = list.getBoundingClientRect();
+      if (thumb.left < strip.left) list.scrollLeft += thumb.left - strip.left - 4;
+      else if (thumb.right > strip.right) list.scrollLeft += thumb.right - strip.right + 4;
+      list._activeThumb = activeThumb;
+    }
+  }
+
+  async function requestLiveImage(scope, index) {
+    const images = liveView.images, key = liveView.key, entry = { loading: true };
+    images.delete(index);
+    images.set(index, entry);
+    if (images.size > 8) images.delete(images.keys().next().value);
+    $('live-slide-stage').setAttribute('aria-busy', 'true');
+    try {
+      const result = await window.pywebview.api.action('live_image', { scope, index });
+      if (result?.ok && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(result.image)) entry.src = result.image;
+      else entry.error = result?.message || '当前课件页的图片暂不可用。';
+    } catch (error) {
+      entry.error = '暂未能读取课件图片，请重试。';
+    }
+    if (liveView.key !== key || images.get(index) !== entry) return;
+    entry.loading = false;
+    renderLive();
+  }
+
+  async function saveLiveSettings(changes) {
+    const live = ui.snapshot?.live;
+    if (!live || ui.pending) return;
+    const settings = { enabled: Boolean(live.enabled), notify: Boolean(live.notify), sound: Boolean(live.sound), ...changes };
+    liveView.settingDraft = settings;
+    try { return await sendAction('live_settings', settings); }
+    finally { liveView.settingDraft = null; renderLive(); }
+  }
+
+  async function handleLiveAction(action, target) {
+    const live = ui.snapshot?.live;
+    if (!live) return;
+    if (action === 'live_question') return readQuiz();
+    if (action === 'live_confirm') return submitQuiz();
+    if (action === 'live_edit' && quiz) return reviewQuiz(false);
+    if (action === 'live_toggle') return saveLiveSettings({ enabled: !live.enabled });
+    if (action === 'live_open' || action === 'live_open_browser') {
+      liveView.fromClassroom = true;
+      const result = action === 'live_open'
+        ? await sendAction('live_open', { scope: live.scope, id: target.dataset.id })
+        : await sendAction('open_browser');
+      if (result?.ok) navigate('browser', true);
+      else { liveView.fromClassroom = false; renderLive(); }
+      return;
+    }
+    const { scope } = live, index = liveView.selected;
+    if (action === 'live_follow') {
+      liveView.following = !liveView.following;
+      renderLive();
+    } else if (['live_prev', 'live_next', 'live_page'].includes(action)) {
+      const slides = liveSlides(live), position = slides.findIndex(slide => slide.index === index);
+      const nextIndex = action === 'live_page' ? Number(target.dataset.liveIndex) : slides[position + (action === 'live_prev' ? -1 : 1)]?.index;
+      if (slides.some(slide => slide.index === nextIndex)) {
+        liveView.selected = nextIndex;
+        liveView.following = false;
+        renderLive();
+      }
+    } else if (scope && action === 'live_notes') {
+      await sendAction('live_ask', { scope, index: 0, question: '请根据已同步的课堂课件整理一份中文课堂笔记，列出主题、关键概念、需要复习的问题，以及材料中未说明的内容。' });
+    } else if (scope && index && action === 'live_retry_image' && hasAPI()) {
+      requestLiveImage(scope, index);
+      renderLive();
+    } else if (action === 'live_zoom') {
+      const src = liveView.images.get(index)?.src;
+      const dialog = $('live-zoom-dialog');
+      if (src && !dialog.open) {
+        setText('live-zoom-title', `课件预览 · 第 ${index} 页`);
+        $('live-zoom-image').alt = `第 ${index} 页课件`;
+        $('live-zoom-image').src = src;
+        dialog.showModal();
+      }
+    } else if (scope && index && action.startsWith('live_export_')) {
+      const key = liveView.key;
+      liveView.exportStatus = '正在导出课件…';
+      const result = await sendAction('live_export', { scope, index: action === 'live_export_all' ? 0 : index, format: action === 'live_export_jpg' ? 'jpg' : 'pdf' });
+      if (liveView.key === key) {
+        liveView.exportStatus = result?.message || (result?.ok ? '已导出课件。' : '导出未完成，请重试。');
+        renderLive();
+      }
+    }
   }
 
   function renderBrowser() {
@@ -130,7 +588,7 @@
   function renderAssessment() {
     const s = ui.snapshot, a = s?.assessment || {};
     const button = $('browser-assessment-tools'), panel = $('assessment-panel');
-    button.hidden = loginGate() || !s?.browser?.enabled || !s.assessment;
+    button.hidden = loginGate() || liveView.fromClassroom && ui.page === 'browser' || !s?.browser?.enabled || !s.assessment;
     if (button.hidden) {
       panel.hidden = true;
       setAssessmentEffortOpen(false);
@@ -195,12 +653,15 @@
     }
     $('assessment-review').disabled = browserBusy || !a.has_key || s.browser.phase !== 'ready';
     $('assessment-read-started').hidden = !chatting;
+    $('assessment-preview').hidden = !chatting;
+    $('assessment-preview').disabled = browserBusy || s.browser.phase !== 'ready';
+    setText('assessment-preview', a.operation === 'preview' ? '识别中…' : '识别题目');
     const courseExercise = /\/ai-workspace\/lms-graph\/\d+\/exercise\/\d+(?:[/?#]|$)/.test(s.browser.url || '');
     const runLabel = courseExercise ? '处理当前作业' : '填写当前题页';
     setText('assessment-run-label', runLabel);
     setText('assessment-review', runLabel);
     $('assessment-read-started').title = $('assessment-review').title = courseExercise ?
-      '开放型作业使用 DeepSeek V4 Pro 逐轮打字并发送；网站可能在对话中评分' : '填写并复核，交卷前由你检查';
+      '普通作业填写后由你提交。开放型对话作业使用 DeepSeek V4 Pro 逐轮发送，网站可能在对话中评分' : '填写并复核，交卷前由你检查';
     $('assessment-read-started').disabled = $('assessment-review').disabled;
     $('assessment-read-page').disabled = browserBusy;
     if (!a.available) $('assessment-read-page').checked = false;
@@ -533,7 +994,7 @@
         const label = make('div', 'assessment-assistant-label');
         const mark = make('span', 'assessment-assistant-mark');
         mark.append(icon('sparkles'));
-        label.append(mark, make('span', '', 'DeepSeek'));
+        label.append(mark, make('span', '', item.local_preview ? '本机读题' : 'DeepSeek'));
         entry.append(label);
       }
       if (item.reasoning || item.steps?.length) {
@@ -551,7 +1012,7 @@
         if (item.reasoning) details.append(make('p', 'assessment-chat-text', item.reasoning));
         entry.append(details);
       }
-      entry.append(user ? make('p', 'assessment-chat-text', item.text) : formatAssessmentResponse(item.text));
+      entry.append(user || item.local_preview ? make('p', 'assessment-chat-text', item.text) : formatAssessmentResponse(item.text));
       const sources = make('div', 'assessment-sources');
       (item.sources || []).forEach(source => {
         const link = make('a', 'assessment-source', source.title || source.url);
@@ -566,7 +1027,7 @@
       const toolResult = assessmentReceipt(item.receipt);
       if (toolResult) entry.append(toolResult);
       if (!user && item.text) {
-        const copy = make('button', 'assessment-copy', '复制回复');
+        const copy = make('button', 'assessment-copy', item.local_preview ? '复制题目' : '复制回复');
         copy.type = 'button';
         copy.addEventListener('click', () => copyAssessmentReply(item.text));
         const footer = make('div', 'assessment-reply-footer');
@@ -710,6 +1171,7 @@
   function renderWindowFrame() {
     const available = windowControlsAvailable(), maximized = Boolean(ui.snapshot && ui.snapshot.window.maximized);
     const closing = ui.snapshot && ui.snapshot.state.phase === 'closing';
+    $('live-background').disabled = !available || closing || ui.windowPending;
     document.body.classList.toggle('window-is-maximized', maximized);
     document.body.classList.toggle('window-controls-connected', available);
     const desktopGlass = Boolean(available && ui.snapshot.window.desktop_glass);
@@ -1469,6 +1931,7 @@
   function syncDisabled() {
     if (typingWindow) { syncTypingControls(); return; }
     renderAssessment();
+    renderLive();
     const s = ui.snapshot, busy = locked();
     $('primary-button').disabled = ui.pending || !s || !s.state.primary || !s.state.primary.enabled;
     $('primary-button').setAttribute('aria-busy', String(ui.pending));
@@ -1526,12 +1989,17 @@
 
   function navigate(page, immediate = false) {
     if (loginGate()) return;
-    if (!pageNames[page]) return;
+    if (!pageNames[page] || page === 'live' && !ui.snapshot?.live) return;
     const nextPage = $('page-' + page);
     if (page === ui.page && (!immediate || !nextPage.hidden)) return;
     closeCatalogMenu();
     const oldPage = $('page-' + ui.page), token = ++ui.navigationToken;
     ui.page = page;
+    if (page !== 'live') {
+      clearTimeout(liveCountdownTimer);
+      if ($('live-zoom-dialog').open) $('live-zoom-dialog').close();
+    }
+    if (page !== 'browser') liveView.fromClassroom = false;
     if (ui.snapshot) renderHeader();
     // Hidden pages do not consume DOM work for every background snapshot.
     // Materialize their latest display data only when the user opens them.
@@ -1541,8 +2009,9 @@
     else if (!ui.snapshot?.separate_typing && page === 'tools') renderTools();
     document.body.classList.toggle('tools-page-active', page === 'tools');
     document.body.classList.toggle('browser-page-active', page === 'browser');
+    document.body.classList.toggle('live-page-active', page === 'live');
     syncDisabled();
-    document.querySelectorAll('[data-page]').forEach((button) => { const active = button.dataset.page === page; button.classList.toggle('is-active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
+    document.querySelectorAll('.navigation [data-page]').forEach((button) => { const active = button.dataset.page === page; button.classList.toggle('is-active', active); if (active) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
     setText('page-breadcrumb', pageNames[page]);
     closeMenu();
     oldPage.classList.add('is-leaving');
@@ -1550,7 +2019,7 @@
       if (token !== ui.navigationToken) return;
       document.querySelectorAll('.page-panel').forEach((panel) => { panel.hidden = panel !== nextPage; panel.classList.remove('is-leaving', 'is-active'); });
       nextPage.classList.add('is-active');
-      if (page === 'browser') document.querySelector('.main-content').scrollTop = 0;
+      if (page === 'browser' || page === 'live') document.querySelector('.main-content').scrollTop = 0;
       requestBrowserLayout();
     };
     if (immediate || page === 'browser' || oldPage.id === 'page-browser') showPage();
@@ -1593,7 +2062,7 @@
       const result = hasAPI() ? await window.pywebview.api.action(name, payload) : window.__RAIN_DEMO__ ? await demoAction(name, payload) : { ok: false, message: '桌面连接暂不可用，请重新打开程序。' };
       if (result && result.navigate) navigate(result.navigate);
       if (name === 'switch_site' && result && result.ok) closeSettings();
-      if (result && result.message) showToast(result.message, result.ok === false);
+      if (result && result.message && name !== 'live_export') showToast(result.message, result.ok === false);
       if (result && result.ok === false && name === 'switch_site') setText('site-error', result.message || '站点切换未成功');
       await refreshSnapshot(true);
       return result;
@@ -1610,6 +2079,7 @@
   }
 
   async function handleAction(action, target) {
+    if (action.startsWith('live_')) { await handleLiveAction(action, target); return; }
     if (action === 'open_unfinished_tasks') { openUnfinishedTasks(target.dataset.overviewGroup); return; }
     if (action === 'focus_course_reminder') { focusCourseReminder(target.dataset.id); return; }
     if (action === 'assessment_toggle') {
@@ -1657,6 +2127,12 @@
       const result = await sendAction(action, { ...assessmentOptions(), id: target.dataset.id });
       assessmentFeedback = result?.ok ? '' : result?.message || '任务未能启动，请稍后重试。';
       if (result?.ok) assessmentTab = activeReviewId && activeReviewId !== previousReviewId ? 'review' : 'chat';
+      renderAssessment();
+      return;
+    }
+    if (action === 'assessment_preview') {
+      const result = await sendAction(action, {});
+      assessmentFeedback = result?.ok ? '' : result?.message || '读题失败，请检查当前网页。';
       renderAssessment();
       return;
     }
@@ -1831,6 +2307,31 @@
     renderCourseReminders();
   });
   $('primary-button').addEventListener('click', () => sendAction('primary'));
+  $('live-auto').addEventListener('change', async event => {
+    const live = ui.snapshot?.live;
+    if (!live) return;
+    const enabled = event.target.checked;
+    autoDraft = enabled;
+    try {
+      await sendAction('live_auto', enabled ?
+          {enabled,scope:live.scope,lesson:live.open_lesson} : {enabled});
+    } finally {
+      autoDraft = null;
+      renderLive();
+    }
+  });
+  $('live-notify').addEventListener('change', event => saveLiveSettings({ notify: event.target.checked }));
+  $('live-sound').addEventListener('change', event => saveLiveSettings({ sound: event.target.checked }));
+  $('live-ask-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = $('live-question'), question = input.value.trim();
+    const scope = ui.snapshot?.live?.scope;
+    if (!scope || !question || $('live-ask').disabled) return;
+    const index = $('live-ai-scope').value === 'current' ? liveView.selected : 0;
+    const result = await sendAction('live_ask', { scope, question, index });
+    if (result?.ok && ui.snapshot?.live?.scope === scope && input.value.trim() === question) input.value = '';
+  });
+  $('live-zoom-dialog').addEventListener('close', () => $('live-zoom-image').removeAttribute('src'));
   $('browser-address-form').addEventListener('submit', event => {
     event.preventDefault();
     if (!$('browser-go').disabled) sendAction('browser_command', { command: 'go', url: $('browser-address').value.trim() });
@@ -1983,9 +2484,11 @@
   });
   $('site-form').addEventListener('submit', (event) => { event.preventDefault(); if (locked()) return; const url = $('site-url').value.trim(); if (!url) { setText('site-error', '请输入学校使用的雨课堂主页地址。'); return; } sendAction('switch_site', { url }); });
   document.addEventListener('keydown', (event) => {
+    if (supportDialog.open) return;
     if (event.key === 'Escape') {
       // Close a foreground layer first. Escape never edits or clears the local
       // draft, and only active typing operations receive the stop shortcut.
+      if ($('live-zoom-dialog').open) return;
       if (!$('settings-overlay').hidden) { event.preventDefault(); closeSettings(); return; }
       if (closeCatalogMenu(true)) { event.preventDefault(); return; }
       if (!$('more-menu').hidden) { event.preventDefault(); closeMenu(); return; }

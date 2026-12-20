@@ -16,6 +16,7 @@ from browser.assessment_page import (adapt_groups, normalize_capture, question_s
     surface_script, fill_script, verify_fill_script, eligibility_script, question_states_script,
     locate_question_script, save_feedback_script)
 from browser.assessment_route import assessment_origin
+from browser.assessment_metadata import requires_file
 
 
 @dataclass(frozen=True)
@@ -169,8 +170,17 @@ class AgentBrowser:
             if surface != self.surface:
                 raise ValueError('页面观察已过期。')
             proposals = adapt_groups(surface, groups)
-        result = self._eval(question_script(self._check(), self.registry, proposals))
-        questions, warnings = normalize_capture(result)
+        script = question_script(self._check(), self.registry, proposals)
+        result = self._eval(script)
+        visual = {}
+        if result.get('visual'):
+            from browser.assessment_ocr import read_regions
+            visual = read_regions(self.page, self.registry, result['visual'], self.cancelled)
+            if self._eval(script) != result:
+                raise ValueError('识别期间题目已改变，请重新读取。')
+        questions, warnings = normalize_capture(result, visual)
+        if visual and any(requires_file(q['stem']) for q in questions):
+            raise ValueError('此任务要求提交文件，请手动完成。')
         if self.navigation_revision != revision:
             raise ValueError('读取期间题页已切换，请重新读取。')
         capture = questions, warnings, revision
