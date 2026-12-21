@@ -166,6 +166,15 @@ class AgentBrowser:
     def read_assessment_page(self, surface=None, groups=None):
         proposals = None
         revision = self.navigation_revision
+        if surface is None and '/ai-workspace/lms-graph/' in self.page.url:
+            from browser.open_work import preview_question
+            self._check()
+            preview = preview_question(self.page, self.home, self.cancelled)
+            if preview is not None:
+                self.capture = None  # A conversation has no form controls to bind.
+                if self.navigation_revision != revision:
+                    raise ValueError('读取期间题页已切换，请重新读取。')
+                return (*preview, revision)
         if surface is not None:
             if surface != self.surface:
                 raise ValueError('页面观察已过期。')

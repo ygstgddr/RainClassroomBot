@@ -2,7 +2,7 @@
 
 面向 Windows 的雨课堂桌面工作台。在同一窗口登录、选择课程、扫描待办，顺序处理已适配的视频、图文和 PPT，并以服务器记录确认完成。
 
-**当前版本 v0.8.13** · Windows 10/11 x64 · 需要 Microsoft Edge 和 WebView2 Runtime
+**当前版本 v0.8.14** · Windows 10/11 x64 · 需要 Microsoft Edge 和 WebView2 Runtime
 
 [下载 Windows 版](https://github.com/ygstgddr/RainClassroomBot/releases/latest) · [更新记录](CHANGELOG.md) · [验证范围](VALIDATION.md) · [开发与打包](docs/DEVELOPMENT.md) · [问题反馈](https://github.com/ygstgddr/RainClassroomBot/issues)
 
@@ -11,17 +11,17 @@
 ## 安装与升级
 
 1. 确认电脑已安装 Microsoft Edge 和 Evergreen WebView2 Runtime。缺少后者时可[下载安装](https://developer.microsoft.com/en-us/microsoft-edge/webview2/consumer/)。
-2. 在[发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest)下载 `RainClassroomBot-0.8.13-Windows-x64-Setup.exe`。安装包包含 Python 和程序依赖，按向导安装到当前用户目录即可。
+2. 在[发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest)下载 `RainClassroomBot-0.8.14-Windows-x64-Setup.exe`。安装包包含 Python 和程序依赖，按向导安装到当前用户目录即可。
 3. 从开始菜单打开「雨课堂学习工作台」。默认路径为 `%LOCALAPPDATA%\Programs\RainClassroomBot`。
 
 已有版本先正常退出。使用安装器时选择原 `RainClassroomBot.exe` 所在目录，即可沿用配置、登录和任务数据。手动更新旧便携版时，将新版 `RainClassroomBot.exe`、整个 `_internal/`、`VERSION.txt` 和说明文档一起替换，并保留运行数据目录。升级后可在「我的课程」刷新并重新扫描，补齐旧记录中的任务起止时间。
 
 软件内可从「站点与设置 → 软件更新」检查正式版、查看说明并下载。待任务和打字都停止后，选择「安装并退出」。安装向导使用当前程序目录，卸载后也会保留配置和学习数据。见[安装、覆盖升级与卸载](docs/INSTALLER.md)。
 
-下载后可用 PowerShell 核对发布页的 `SHA256SUMS-0.8.13.txt`。
+下载后可用 PowerShell 核对发布页的 `SHA256SUMS-0.8.14.txt`。
 
 ```powershell
-Get-FileHash .\RainClassroomBot-0.8.13-Windows-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\RainClassroomBot-0.8.14-Windows-x64-Setup.exe -Algorithm SHA256
 ```
 
 ## 学习任务

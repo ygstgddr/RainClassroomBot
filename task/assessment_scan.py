@@ -3,7 +3,7 @@ import asyncio
 import hashlib
 import time
 
-from core.errors import AdaptationRequired, LoginRequired, RetryableError
+from core.errors import AdaptationRequired, LoginRequired, OpenWorkError, RetryableError
 from core.courses import window_reason, timestamp
 
 
@@ -173,7 +173,7 @@ async def open_assessment(adapter, browser, store):
         result['message'] = '请在内置浏览器完成登录或网页验证，再重新选择任务。'
     except RetryableError:
         result['message'] = '读取课程时网络连接失败，请稍后重试。'
-    except AdaptationRequired as exc:
+    except (AdaptationRequired, OpenWorkError) as exc:
         result['message'] = str(exc)[:200]
     except Exception:
         pass

@@ -51,6 +51,32 @@ def test_ordinary_exercise_opens_in_workspace_and_waits_for_editor():
     asyncio.run(run())
 
 
+def test_open_work_unmarked_catalog_and_wrong_task():
+    async def run():
+        async with async_playwright() as engine, await engine.chromium.launch(channel='msedge') as edge:
+            b = EdgeManager({'base_url': SITE})
+            b.page = await edge.new_page()
+            wrapper = '/v2/web/cloud/student/exercise/openWorkAgent/11/22/33'
+            inner = '/ai-workspace/open-work-agent'
+            bodies = {
+                WORKSPACE: f'<iframe src="{FRAME}"></iframe>',
+                FRAME: '<div class="open-work-problem-body">说明</div><div class="agent-card">'
+                       f'<div class="agent-actions"><button onclick="location.href=\'{wrapper}\'">去对话</button></div></div>',
+                wrapper: f'<iframe src="{inner}"></iframe>',
+                inner: '<div class="open-work-view-action">问答</div>'}
+            await b.page.route('**/*', lambda r: r.fulfill(
+                content_type='text/html; charset=utf-8', body=bodies[r.request.url[len(SITE):]]))
+            task = dict(kind='homework', leaf_type=6, classroom_id='11', leaf_id='22', title='对话')
+            await b.open_task(task, entry_allowed=lambda: True)
+            await b.page.frame_locator('iframe').get_by_text('去对话').wait_for(timeout=3000)
+            with pytest.raises(AdaptationRequired):
+                await b.start_assessment(dict(task, open_work=True, leaf_id='33'), SITE, lambda: True)
+            assert b.page.frames[-1].url == SITE + FRAME
+            assert await b.start_assessment(task, SITE, lambda: True)
+            assert b.page.frames[-1].url == SITE + inner
+    asyncio.run(run())
+
+
 def test_stale_completed_entry_leaves_inventory_without_opening(tmp_path):
     store = Store(tmp_path)
     store.set('desired', 'assessment_open')

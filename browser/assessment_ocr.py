@@ -51,6 +51,47 @@ def _crop(image, boxes, box):
                         min(image.height, round(max(y+h for _, y, _, h in boxes) * sy))))
 
 
+def _recognize_paths(paths, cancelled):
+    if not paths or cancelled():
+        return []
+    values = recognize(paths)
+    # Short labels sometimes produce no lines at the first scale.
+    retry = []
+    for index, value in enumerate(values):
+        if value or cancelled():
+            continue
+        with Image.open(paths[index]) as image:
+            if max(image.size) > 2400:
+                continue
+            larger = image.resize(tuple(round(d * 1.5) for d in image.size), Image.Resampling.LANCZOS)
+        larger.save(paths[index])
+        retry.append(index)
+    if retry and not cancelled():
+        for index, text in zip(retry, recognize([paths[i] for i in retry])):
+            values[index] = text
+    return [_clean(v) if 0 < len(v) < 2000 else '' for v in values]
+
+
+def read_messages(images, cancelled):
+    """Only the visible, marked assignment text is passed to local Windows OCR."""
+    with TemporaryDirectory(prefix='rain-dialogue-') as folder:
+        paths = []
+        for data in images:
+            if cancelled():
+                raise ValueError('已停止识别。')
+            with Image.open(BytesIO(data)) as image:
+                scale = min(2, 3800 / max(image.size))
+                size = tuple(max(1, round(d * scale)) for d in image.size)
+                region = image.convert('RGB').resize(size, Image.Resampling.LANCZOS)
+                path = Path(folder) / f'{len(paths)}.png'
+                ImageOps.expand(region, border=24, fill='white').save(path)
+                paths.append(path)
+        results = _recognize_paths(paths, cancelled)
+        if len(results) != len(paths) or not all(results):
+            raise ValueError('本机未能识别开放作业的专用字体，请检查中文 OCR 或手动核对。')
+        return results
+
+
 def read_regions(page, registry, regions, cancelled):
     paths, sequences = [], {}
     with TemporaryDirectory(prefix='rain-question-') as folder:
@@ -91,28 +132,10 @@ def read_regions(page, registry, regions, cancelled):
                 continue
             finally:
                 handle.dispose()
-        if not paths or cancelled():
-            return {}
-        values = recognize(paths)
-        # Short labels sometimes produce no lines at the first scale. Retry
-        # only those crops and leave them unreadable if the second pass fails.
-        retry = []
-        for index, value in enumerate(values):
-            if value or cancelled():
-                continue
-            with Image.open(paths[index]) as image:
-                if max(image.size) > 2400:
-                    continue
-                larger = image.resize(tuple(round(d * 1.5) for d in image.size), Image.Resampling.LANCZOS)
-            larger.save(paths[index])
-            retry.append(index)
-        if retry and not cancelled():
-            for index, text in zip(retry, recognize([paths[i] for i in retry])):
-                values[index] = text
-        # The shared recognizer caps each result at 2000 characters.
+        values = _recognize_paths(paths, cancelled)
         results = {}
         for key, sequence in sequences.items():
             indexes = [i for i in sequence if isinstance(i, int)]
-            if indexes and all(i < len(values) and 0 < len(values[i]) < 2000 for i in indexes):
-                results[key] = ''.join(_clean(values[i]) if isinstance(i, int) else i for i in sequence)
+            if indexes and all(i < len(values) and values[i] for i in indexes):
+                results[key] = ''.join(values[i] if isinstance(i, int) else i for i in sequence)
         return results

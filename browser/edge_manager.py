@@ -268,8 +268,11 @@ class EdgeManager:
     async def start_assessment(self, task, course_url, allowed):
         """Start only a unique control on the selected assessment's landing page."""
         if task.get('open_work'):
-            from browser.open_work import open_chat
+            from browser.open_work import EXERCISE, open_chat
             self.assessment_details = {}
+            route = EXERCISE.fullmatch(urlsplit(self.page.url).path)
+            if not route or route.groups() != (str(task.get('classroom_id')), str(task.get('leaf_id'))):
+                raise AdaptationRequired('网页打开了其他任务，已停止。请重新选择。')
             return await open_chat(self.page, self.page.url, self.config['base_url'],
                                    lambda: not allowed(), expected=True) is not None
         course_path = urlsplit(course_url).path
@@ -298,6 +301,11 @@ class EdgeManager:
                 if len(frames) != 1:
                     await asyncio.sleep(.2)
                     continue
+                # Older catalogs may omit the open-work flag, even for a tutor task.
+                from browser.open_work import LANDING, open_chat
+                if await frames[0].locator(LANDING + ', .agent-card .agent-actions:visible').count():
+                    return await open_chat(self.page, self.page.url, self.config['base_url'],
+                                           lambda: not allowed(), expected=True) is not None
             else:
                 frames = self.page.frames
             for frame in frames:

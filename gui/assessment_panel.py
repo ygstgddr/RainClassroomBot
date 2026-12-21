@@ -486,6 +486,8 @@ class AssessmentPanel:
                 parts = [f'当前页共 {len(questions)} 个答题项', *warnings]
                 material = ''
                 for q in questions:
+                    if q.get('response_mode') == 'dialogue':
+                        return '\n\n'.join([q['label'], q['stem'], *warnings])
                     if q.get('material') and q['material'] != material:
                         material = q['material']
                         parts.append(material)
