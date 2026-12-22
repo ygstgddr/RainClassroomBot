@@ -1,5 +1,6 @@
 """检测用户实际可见的验证界面，忽略站点预加载的透明、屏外 iframe。"""
 from playwright.async_api import Error as PlaywrightError
+from playwright.sync_api import Error as SyncPlaywrightError
 
 
 ON_SCREEN = '''e => {
@@ -34,3 +35,27 @@ async def visible_security_challenge(frame):
     except PlaywrightError:
         pass  # 导航中验证框被移除不应触发登录暂停。
     return False
+
+
+# Observe the visible prompt only. The user completes it in the WebView.
+_CHECK_PROMPT = """() => {
+    const shown = """ + ON_SCREEN + """;
+    const widgets = 'iframe[src*="drag_ele"],iframe[src*="captcha" i],iframe[title*="验证"],' +
+        '[id*="captcha" i], [class*="captcha" i], .geetest_panel, .verify-box, .yidun_popup';
+    for (const el of document.querySelectorAll(widgets)) if (shown(el)) return true;
+    const labels = 'dialog, [role=dialog], .el-message-box, .el-dialog, .verify-wrap, .verification, [class*="verify" i]';
+    return [...document.querySelectorAll(labels)].some(el =>
+        /安全验证|人机验证|请完成验证|拖动滑块|滑动验证|验证码/.test(el.innerText || '') && shown(el));
+}"""
+
+
+def exercise_challenge(page, frame):
+    """Ignore preloaded/off-screen widgets, including nested invisible frames."""
+    try:
+        if page.evaluate(_CHECK_PROMPT):
+            return True
+        return bool(frame and not frame.is_detached() and frame.evaluate(_CHECK_PROMPT)
+                    and frame.frame_element().evaluate(ON_SCREEN))
+    except SyncPlaywrightError:
+        # A detached exercise is handled by the controller's navigation guard.
+        return False

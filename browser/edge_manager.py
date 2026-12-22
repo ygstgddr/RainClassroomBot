@@ -306,6 +306,10 @@ class EdgeManager:
                 if await frames[0].locator(LANDING + ', .agent-card .agent-actions:visible').count():
                     return await open_chat(self.page, self.page.url, self.config['base_url'],
                                            lambda: not allowed(), expected=True) is not None
+                # A completed first item has no inputs. The next item still can.
+                from browser.step_exercise import STEP_STATE
+                if await frames[0].evaluate(STEP_STATE):
+                    return True
             else:
                 frames = self.page.frames
             for frame in frames:

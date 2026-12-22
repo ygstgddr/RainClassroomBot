@@ -24,7 +24,8 @@ def test_landing_metadata_distinguishes_optional_attachments_and_missing_time():
 
 def test_free_response_equivalence_requires_explicit_agreement(monkeypatch):
     question = dict(id='1', kind='text', response_mode='written', stem='解释检验结论', options=[], issues=[])
-    def solve(batch, key, role):
+    def solve(batch, key, role, *, model):
+        assert model == assessment_model.MODEL
         return {'1': {'answer': role, 'reason': '统计量与结论'}}
     monkeypatch.setattr(assessment_model, '_solve_batch', solve)
     for equivalent in (True, False):

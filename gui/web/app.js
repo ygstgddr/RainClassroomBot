@@ -651,18 +651,21 @@
       meter.title = '本次对话累计 · ' + detail;
       meter.setAttribute('aria-label', meter.title);
     }
-    $('assessment-review').disabled = browserBusy || !a.has_key || s.browser.phase !== 'ready';
+    $('assessment-review').disabled = a.exercise_wait ? ui.pending : browserBusy || !a.has_key || s.browser.phase !== 'ready';
     $('assessment-read-started').hidden = !chatting;
     $('assessment-preview').hidden = !chatting;
     $('assessment-preview').disabled = browserBusy || s.browser.phase !== 'ready';
     setText('assessment-preview', a.operation === 'preview' ? '识别中…' : '识别题目');
     const courseExercise = /\/ai-workspace\/lms-graph\/\d+\/exercise\/\d+(?:[/?#]|$)/.test(s.browser.url || '');
-    const runLabel = courseExercise ? '处理当前作业' : '填写当前题页';
+    const runLabel = a.exercise_wait ? '已验证，继续' : courseExercise ? '处理当前作业' : '填写当前题页';
     setText('assessment-run-label', runLabel);
     setText('assessment-review', runLabel);
     $('assessment-read-started').title = $('assessment-review').title = courseExercise ?
-      '普通作业填写后由你提交。开放型对话作业使用 DeepSeek V4 Pro 逐轮发送，网站可能在对话中评分' : '填写并复核，交卷前由你检查';
+      '逐题练习复核后自动逐题提交。普通作业由你提交。开放型对话使用 DeepSeek V4 Pro 逐轮发送' : '填写并复核，交卷前由你检查';
     $('assessment-read-started').disabled = $('assessment-review').disabled;
+    if (a.exercise_wait) {
+      $('assessment-read-started').title = $('assessment-review').title = '确认已手动完成验证，核对未提交的本题后继续';
+    }
     $('assessment-read-page').disabled = browserBusy;
     if (!a.available) $('assessment-read-page').checked = false;
     $('assessment-chat-input').disabled = $('assessment-send').disabled = busy || !a.has_key;
@@ -687,7 +690,7 @@
     $('assessment-failed-courses').hidden = !failed.length;
     $('assessment-task-count').hidden = !tasks.length;
     setText('assessment-task-count', tasks.length);
-    setText('assessment-message', assessmentFeedback || a.message ||
+    setText('assessment-message', a.exercise_wait || assessmentFeedback || a.message ||
       (a.operation === 'agent' && chatting ? '' : a.entry?.message || ''));
 
     $('assessment-tasks').hidden = !tasks.length;
@@ -2137,6 +2140,11 @@
       return;
     }
     if (action === 'assessment_run_current') {
+      if (ui.snapshot?.assessment?.exercise_wait) {
+        const result = await sendAction('assessment_resume_exercise', {});
+        assessmentFeedback = result?.ok ? '' : result?.message || '请检查当前题状态。';
+        return;
+      }
       const previousReviewId = activeReviewId;
       const result = await sendAction(action, assessmentOptions());
       assessmentFeedback = result?.ok ? '' : result?.message || '操作未能启动，请重试。';

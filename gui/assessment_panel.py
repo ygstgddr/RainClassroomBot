@@ -87,6 +87,9 @@ class AssessmentPanel:
         self.entry_id = None
         self.entry_options = None
         self.agent_uses_browser = False
+        self.exercise_checkpoint = {}
+        self.resume_exercise = None
+        self.resume_message = ''
         self.active_model = None
 
     @property
@@ -95,6 +98,10 @@ class AssessmentPanel:
 
     def reset(self, *, clear_chat=False):
         self.scope = object()
+        self.resume_exercise = None
+        self.resume_message = ''
+        if clear_chat:
+            self.exercise_checkpoint = {}
         self.scan_id = None
         self.summary = ''
         self.capture = None
@@ -185,6 +192,7 @@ class AssessmentPanel:
         return {
             'available': available, 'has_key': bool(self.key), 'operation': self.operation,
             'active_model': self.active_model if self.operation == 'agent' else None,
+            'exercise_wait': self.resume_message if self.operation == 'agent' else '',
             'usage': dict(self.usage),
             'phase': phase, 'message': self.message, 'scan_message': report.get('message', ''),
             'stats': stats, 'tasks': tasks, 'failed': report.get('failed', []), 'summary': self.summary,
@@ -368,6 +376,14 @@ class AssessmentPanel:
                 if not cancelled() and ('filled' in result or 'filled' not in self.fill_receipt):
                     self.fill_receipt = result
 
+        def ask_resume(message):
+            with owner._lock:
+                if cancelled():
+                    return None
+                self.resume_message = message
+                self.resume_exercise = threading.Event() if message else None
+                return self.resume_exercise
+
         def run():
             if read:
                 embedded = owner.embedded_browser
@@ -385,6 +401,13 @@ class AssessmentPanel:
         def execute_browser(browser):
             if fill and browser.requires_file():
                 return {'text': '这份任务要求提交文件，已留给你手动完成。'}
+            if fill and hasattr(browser, 'page'):
+                from browser.step_exercise import run_exercise
+                result = run_exercise(browser, key, options['model'], event, cancelled,
+                                      checkpoint=self.exercise_checkpoint, account=self.account,
+                                      ask_resume=ask_resume)
+                if result is not None:
+                    return result
             browser_tools = BrowserAgentTools(browser, key, fill=fill, cancelled=cancelled,
                                               on_event=event, on_receipt=receipt)
             embedded = owner.embedded_browser
@@ -440,6 +463,13 @@ class AssessmentPanel:
             clear_key(self._credential_root())
             self.key = ''
             self.message = '已移除本机密钥。'
+            return {'ok': True}
+        if name == 'assessment_resume_exercise':
+            if payload or self.operation != 'agent' or self.resume_exercise is None:
+                raise ValueError('当前没有等待继续的题目。')
+            self.resume_exercise.set()
+            self.resume_exercise = None
+            self.resume_message = ''
             return {'ok': True}
         if name == 'assessment_cancel':
             if payload:

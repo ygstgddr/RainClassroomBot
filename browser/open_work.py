@@ -253,7 +253,8 @@ async def open_chat(page, source, home, cancelled, *, expected=False):
                 # The open-work instructions also carry the ordinary .problem-body class.
                 if await frame.locator(LANDING + ', .agent-card:visible').count():
                     is_open = True
-                elif not is_open and await frame.locator('.container-problem .item-body .problem-body:visible').count():
+                elif not is_open and await frame.locator(
+                        '.container-problem .item-body :is(.problem-body, .blank-item-dynamic):visible').count():
                     return None
                 link = frame.locator('.agent-card .agent-actions').get_by_text(
                     re.compile(r'^(?:去对话|继续作答)$'))

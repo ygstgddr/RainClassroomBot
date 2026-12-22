@@ -6,7 +6,7 @@
   #define OutputDir "..\dist\installer"
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.8.14"
+  #define AppVersion "0.8.15"
 #endif
 
 [Setup]

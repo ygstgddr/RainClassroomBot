@@ -57,7 +57,8 @@ def test_review_validates_ids_independent_choices_and_skips_unreadable(monkeypat
     questions.append(dict(id='4', kind='', stem='不应发送的乱码题', issues=['缺字']))
     requests = []
 
-    def reply(messages, key, *, reason=False):
+    def reply(messages, key, *, reason=False, model=assessment_model.MODEL):
+        assert model == assessment_model.MODEL
         assert key == 'test-key' and reason
         expected = json.loads(messages[1]['content'])['questions']
         assert [question['id'] for question in expected] == ['1', '2', '3']

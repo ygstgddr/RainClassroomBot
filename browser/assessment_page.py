@@ -69,7 +69,8 @@ _DOM_SCRIPT = r"""
       if (!parent || parent.closest(excluded) || (excludeLabels && parent.closest('label')) || !visible(parent)) continue;
       const link = parent.closest('a[href]');
       if (link && /[?#]\s*[\w.%+-]+\s*=/u.test((link.textContent || '').slice(0, 1000))) continue;
-      const value = cleanText(node.data.slice(0, limit + 100));
+      const value = request.mode === 'surface' && parent.closest('[class*="encrypted-font"]')
+        ? '〔专用字体，请使用 read_questions〕' : cleanText(node.data.slice(0, limit + 100));
       if (value) {
         parts.push(value);
         length += value.length + 1;
@@ -105,7 +106,10 @@ _DOM_SCRIPT = r"""
     return el.getAttribute('role') || el.tagName.toLowerCase();
   };
   const available = el => el.isConnected && shown(el) && !el.matches(':disabled, [readonly]') &&
-    !el.closest('[inert], [aria-disabled=true], [aria-hidden=true]');
+    !el.closest('[inert], [aria-disabled=true]') && (!el.closest('[aria-hidden=true]') ||
+      (el.matches('input.el-radio__original[type=radio][aria-hidden=true]') &&
+       label(el)?.matches('label.homeworkElRadio[role=radio]:not(.is-disabled)') &&
+       !el.parentElement.closest('[aria-hidden=true]')));
   const answerControls = root => [...root.querySelectorAll(formSelector + ', .ueditor-content iframe, .edui-editor-iframeholder iframe')].map(el => {
     if (el.tagName !== 'IFRAME') return el;
     const body = el.contentDocument?.body;
@@ -177,7 +181,9 @@ _DOM_SCRIPT = r"""
       const wrapper = el.closest('label.el-radio[role=radio]');
       const vm = wrapper?.__vue__;
       return vm?.$options?.name === 'ElRadio' && vm.$el === wrapper &&
-        root.contains(vm.$parent?.$el) && ['string','number'].includes(typeof vm.label) ? vm : null;
+        (root.contains(vm.$parent?.$el) || (wrapper.matches('.homeworkElRadio') &&
+          vm.$parent?.$el?.contains(root) && root.contains(wrapper.closest('ul.list-unstyled-radio')))) &&
+        ['string','number'].includes(typeof vm.label) ? vm : null;
     });
     return radios.every(vm => vm && vm.$parent === radios[0].$parent) &&
       new Set(radios.map(vm => vm.label)).size === radios.length ? radios : null;
@@ -198,10 +204,18 @@ _DOM_SCRIPT = r"""
       }
       if (controls.length > 20) issues.push('选项数量超出读取范围');
       for (const el of controls.slice(0, 20)) {
-        const option = labelText(el) || (adapted ? cleanText((el.getAttribute('aria-label') || '').slice(0, 1001)) : '');
-        if (!option || media(label(el))) issues.push('选项缺少可读文字或包含图片');
+        const icon = label(el)?.querySelector('.radioInput svg use')?.getAttribute('xlink:href');
+        const truth = controls.length === 2 && examRadios && !labelText(el) &&
+          (el.value === 'true' && icon === '#icon--tiankongtizhengque' ? '正确' :
+           el.value === 'false' && icon === '#icon--tiankongticuowu' ? '错误' : '');
+        const option = truth || labelText(el) || (adapted ? cleanText((el.getAttribute('aria-label') || '').slice(0, 1001)) : '');
+        if (!option || (!truth && media(label(el)))) issues.push('选项缺少可读文字或包含图片');
         options.push({id: String(options.length + 1), text: option});
       }
+    } else if (!controls.length && root.querySelector('.problem-remark') &&
+               stemNode?.querySelector('span.blank-item-dynamic')) {
+      kind = 'text';
+      issues.push('已提交，仅供查看');
     } else if (controls.length === 1 && ['text','textarea'].includes(type)) {
       kind = 'text';
     } else {
@@ -210,7 +224,7 @@ _DOM_SCRIPT = r"""
     const unresolved = [...root.querySelectorAll('img, canvas, math, video, audio')].some(node =>
       !node.closest('.edui-editor, .attachment-upload, .editor-tips') &&
       !(stemNode?.contains(node) && wordHeaderPlaceholder(node)));
-    if (unresolved || stemNode?.querySelector('svg')) {
+    if (unresolved || [...(stemNode?.querySelectorAll('svg') || [])].some(svg=>!svg.closest('.blank-item-dynamic'))) {
       issues.push('需要核对图片、公式或其他媒体');
     }
     const question = {id, kind, stem: slot ? stem + ' 【第 ' + (slot.index + 1) + ' / ' + slot.total + ' 空】' : stem, options, issues};
@@ -266,12 +280,14 @@ _DOM_SCRIPT = r"""
     for (const doc of docs) {
       for (const root of doc.querySelectorAll(questionsSelector)) {
         if (!visible(root) || root.parentElement?.closest(questionsSelector)) continue;
-        const stem = [...root.querySelectorAll(stemsSelector)].find(visible);
+        const stem = [...root.querySelectorAll(stemsSelector)].find(visible) ||
+          [...root.querySelectorAll('.item-body > div:has(.blank-item-dynamic)')].find(visible);
         if (!stem && !root.hasAttribute('data-question-id')) continue;
         const controls = answerControls(root);
-        if (root.matches('.subject-item, .question-item') && !controls.length) continue;
+        if (root.matches('.subject-item, .question-item') && !controls.length &&
+            !(root.querySelector('.problem-remark') && stem?.querySelector('span.blank-item-dynamic'))) continue;
         const split = controls.length > 1 && controls.every(el => ['text','textarea'].includes(kindOf(el)));
-        const prompt = split ? fillStem(stem, controls) : stemText(stem);
+        const prompt = fillStem(stem, controls);
         for (const [index, group] of (split ? controls.map(el => [el]) : [controls]).entries()) {
           if (rows.length === 80) return {rows, truncated: true};
           rows.push(classify(root, prompt, stem || null, group, String(rows.length + 1),
@@ -287,7 +303,7 @@ _DOM_SCRIPT = r"""
   if (request.mode === 'capture') nodeId.regions = new Map();
   const region = (row, el, field, index = null) => {
     const marker = '[class*="encrypted-font"]';
-    if (!el || !(el.matches(marker) || el.querySelector(marker))) return;
+    if (!el || !(el.matches(marker) || el.querySelector(marker) || el.querySelector('span.blank-item-dynamic'))) return;
     const id = nodeId(el);
     visual.push({id, question:row.question.id, field, index,
       suffix:field === 'stem' && row.slot ? ' 【第 ' + (row.slot.index+1) + ' / ' + row.slot.total + ' 空】' : ''});
@@ -428,7 +444,7 @@ _DOM_SCRIPT = r"""
     const {controls, root, question, stemNode, adapted} = row;
     const allControls = answerControls(root);
     const liveControls = row.slot ? allControls.slice(row.slot.index, row.slot.index+1) : allControls;
-    const liveStem = adapted ? question.stem : row.slot ? fillStem(stemNode, allControls) : stemText(stemNode);
+    const liveStem = adapted ? question.stem : fillStem(stemNode, allControls);
     const live = classify(root, liveStem, stemNode, liveControls, id, adapted, row.slot);
     if (controls.some(el => !available(el)) || liveControls.length !== controls.length ||
         liveControls.some((el, index) => el !== controls[index]) ||
@@ -464,7 +480,8 @@ _DOM_SCRIPT = r"""
         const index = values.indexOf(true);
         const el = controls[index];
         const Event = el.ownerDocument.defaultView.Event;
-        el.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+        if (el.closest('label.homeworkElRadio')) el.click();
+        else el.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
         pending[id] = question.options[index].id;
         continue;
       }

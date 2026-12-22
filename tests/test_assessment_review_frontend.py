@@ -6,6 +6,29 @@ from playwright.async_api import async_playwright
 from tests.test_tools_frontend import display_snapshot, open_page
 
 
+def test_resume_button_signals_the_waiting_agent_instead_of_starting_a_second_one():
+    async def scenario():
+        snapshot, actions = display_snapshot(), []
+        snapshot['browser'] = dict(enabled=True, phase='ready', can_navigate=True)
+        assessment = snapshot['assessment'] = dict(available=True, has_key=True, phase='idle')
+        async with async_playwright() as engine, await engine.chromium.launch(channel='msedge') as browser:
+            page = await open_page(browser, snapshot, actions)
+            await page.locator('[data-page=browser]').click()
+            await page.locator('#browser-assessment-tools').click()
+            await page.wait_for_function('!RainUI.getState().pending')
+            assessment.update(operation='agent', exercise_wait='请完成验证后继续')
+            snapshot['state']['busy'] = True
+            await page.evaluate('s => RainUI.applySnapshot(s)', snapshot)
+            button = page.locator('#assessment-read-started')
+            assert '已验证，继续' in await button.inner_text()
+            assert await button.is_enabled()
+            await button.click(timeout=3000)
+            await page.wait_for_function('!RainUI.getState().pending')
+            assert ('assessment_resume_exercise', {}) in actions
+            assert not any(name=='assessment_run_current' for name, _ in actions)
+    asyncio.run(scenario())
+
+
 def test_review_checklist_keeps_question_actions_and_page_status_separate():
     async def scenario():
         snapshot, actions = display_snapshot(), []

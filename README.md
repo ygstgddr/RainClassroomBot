@@ -2,7 +2,7 @@
 
 面向 Windows 的雨课堂桌面工作台。在同一窗口登录、选择课程、扫描待办，顺序处理已适配的视频、图文和 PPT，并以服务器记录确认完成。
 
-**当前版本 v0.8.14** · Windows 10/11 x64 · 需要 Microsoft Edge 和 WebView2 Runtime
+**当前版本 v0.8.15** · Windows 10/11 x64 · 需要 Microsoft Edge 和 WebView2 Runtime
 
 [下载 Windows 版](https://github.com/ygstgddr/RainClassroomBot/releases/latest) · [更新记录](CHANGELOG.md) · [验证范围](VALIDATION.md) · [开发与打包](docs/DEVELOPMENT.md) · [问题反馈](https://github.com/ygstgddr/RainClassroomBot/issues)
 
@@ -11,17 +11,17 @@
 ## 安装与升级
 
 1. 确认电脑已安装 Microsoft Edge 和 Evergreen WebView2 Runtime。缺少后者时可[下载安装](https://developer.microsoft.com/en-us/microsoft-edge/webview2/consumer/)。
-2. 在[发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest)下载 `RainClassroomBot-0.8.14-Windows-x64-Setup.exe`。安装包包含 Python 和程序依赖，按向导安装到当前用户目录即可。
+2. 在[发布页](https://github.com/ygstgddr/RainClassroomBot/releases/latest)下载 `RainClassroomBot-0.8.15-Windows-x64-Setup.exe`。安装包包含 Python 和程序依赖，按向导安装到当前用户目录即可。
 3. 从开始菜单打开「雨课堂学习工作台」。默认路径为 `%LOCALAPPDATA%\Programs\RainClassroomBot`。
 
 已有版本先正常退出。使用安装器时选择原 `RainClassroomBot.exe` 所在目录，即可沿用配置、登录和任务数据。手动更新旧便携版时，将新版 `RainClassroomBot.exe`、整个 `_internal/`、`VERSION.txt` 和说明文档一起替换，并保留运行数据目录。升级后可在「我的课程」刷新并重新扫描，补齐旧记录中的任务起止时间。
 
 软件内可从「站点与设置 → 软件更新」检查正式版、查看说明并下载。待任务和打字都停止后，选择「安装并退出」。安装向导使用当前程序目录，卸载后也会保留配置和学习数据。见[安装、覆盖升级与卸载](docs/INSTALLER.md)。
 
-下载后可用 PowerShell 核对发布页的 `SHA256SUMS-0.8.14.txt`。
+下载后可用 PowerShell 核对发布页的 `SHA256SUMS-0.8.15.txt`。
 
 ```powershell
-Get-FileHash .\RainClassroomBot-0.8.14-Windows-x64-Setup.exe -Algorithm SHA256
+Get-FileHash .\RainClassroomBot-0.8.15-Windows-x64-Setup.exe -Algorithm SHA256
 ```
 
 ## 学习任务
@@ -81,6 +81,8 @@ Get-FileHash .\RainClassroomBot-0.8.14-Windows-x64-Setup.exe -Algorithm SHA256
 4. 运行中可以收起工作台。浏览器工具栏会显示当前步骤或待处理题数，点击可重新展开。聊天支持复制回复、选择模型和推理强度，也会显示逐条及会话 Token 用量。
 
 可读材料缺失、图片无法识别或答案无法确认时，需要人工核对。点击填写或接手任务后才会授权网页写入。已识别的普通题页与开放型作业使用各自的流程。
+
+**逐题练习。** 在每题都有独立「提交」按钮的练习里，点「处理当前作业」会逐题提交。已提交题会自动跳过。人机验证请手动完成，若没有自动继续，确认当前题尚未提交后点「已验证，继续」。两轮复核未达成一致且有可用候选答案时会追加一次 DeepSeek 调用。只想预览时请点「识别题目」。
 
 **开放型作业。** 在待办中选择「开放型作业 · V4 Pro」，或打开页面后点「处理当前作业」。V4 Pro 根据场景说明和导师对话逐轮起草、复核并写入指定对话框，等待网页确认学生消息后再处理下一问。「停止」会结束后续回答，已发送的消息仍留在网页。雨课堂可能在对话期间给出评分。
 
